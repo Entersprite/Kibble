@@ -5,7 +5,7 @@ import Foundation
 extension AccountRuntime {
     func finalizeUpload(
         _ payload: FinalizeUploadTransfer, request: ServiceRequest, backend: any ChatBackend,
-        context: ServiceSessionContext, epoch: UUID
+        context: ServiceSessionContext, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         if let previous = try storage.operation(payload.operationID) {
             // Reserve also compares the complete original request payload.
@@ -51,7 +51,7 @@ extension AccountRuntime {
 
     private func finishUploadProvider(
         _ payload: FinalizeUploadTransfer, request: ServiceRequest, backend: any ChatBackend,
-        context: ServiceSessionContext, epoch: UUID
+        context: ServiceSessionContext, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         let id = payload.transferID
         let owner = TransferOwner(context)
@@ -84,7 +84,7 @@ extension AccountRuntime {
     }
 
     private func commitUploadReference(
-        _ attachment: Attachment, id: ServiceTransferID, owner: TransferOwner, epoch: UUID
+        _ attachment: Attachment, id: ServiceTransferID, owner: TransferOwner, epoch: RuntimeEpoch
     ) throws {
         // No await separates the lifecycle fence from this canonical write.
         try checkEpoch(epoch)

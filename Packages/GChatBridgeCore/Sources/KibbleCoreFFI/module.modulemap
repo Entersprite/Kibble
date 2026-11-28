@@ -1,0 +1,4 @@
+module KibbleCoreFFI [system] {
+    header "shim.h"
+    export *
+}

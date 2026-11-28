@@ -1,4 +1,5 @@
 import Foundation
+internal import KibbleCoreFFI
 
 /// How an `/api/` response body was actually encoded.
 ///
@@ -65,29 +66,9 @@ public enum APIResponseBody {
     /// out wrong, so on a shape we have not yet observed live, erring generous
     /// is the correct side to be wrong on.
     static func looksBase64(_ data: Data) -> Bool {
-        let stripped = data.filter { !isASCIIWhitespace($0) }
-        guard !stripped.isEmpty, stripped.count % 4 == 0 else { return false }
-        return stripped.allSatisfy(isBase64Byte)
-    }
-
-    private static func isBase64Byte(_ byte: UInt8) -> Bool {
-        switch byte {
-        case UInt8(ascii: "A") ... UInt8(ascii: "Z"),
-             UInt8(ascii: "a") ... UInt8(ascii: "z"),
-             UInt8(ascii: "0") ... UInt8(ascii: "9"),
-             UInt8(ascii: "+"), UInt8(ascii: "/"), UInt8(ascii: "="):
-            true
-        default:
-            false
-        }
-    }
-
-    private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
-        switch byte {
-        case UInt8(ascii: " "), UInt8(ascii: "\t"), UInt8(ascii: "\r"), UInt8(ascii: "\n"):
-            true
-        default:
-            false
+        data.withUnsafeBytes { buffer in
+            let bytes = buffer.bindMemory(to: UInt8.self)
+            return kibble_api_looks_base64(bytes.baseAddress, bytes.count)
         }
     }
 }

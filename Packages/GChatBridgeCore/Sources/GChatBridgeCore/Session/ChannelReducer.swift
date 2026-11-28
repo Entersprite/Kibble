@@ -1,4 +1,5 @@
 import Foundation
+internal import KibbleCoreFFI
 
 /// Where the channel is.
 public enum ChannelPhase: Sendable, Hashable {
@@ -129,8 +130,7 @@ public struct ChannelState: Sendable {
     /// repo owner reported (an outage longer than about eight seconds never
     /// recovered): the ladder now keeps climbing to `RetryPolicy`'s 32-second
     /// ceiling and holds there, under two requests a minute, rather than
-    /// giving up. See `ChannelFailure.isRecoverable` and
-    /// `ChannelState.failed(_:)`.
+    /// giving up. See `ChannelFailure.isRecoverable` and the Rust lifecycle reducer.
     public fileprivate(set) var attempt = 0
 
     /// Framing state for the *current* stream. Reset on every reopen: a partial
@@ -141,229 +141,175 @@ public struct ChannelState: Sendable {
     public init() {}
 }
 
-/// The channel's state machine.
-///
-/// `(Input) -> (State, [Effect])`, the shape session 1 §9 specified for this
-/// component and `SyncReducer` already uses — so the repo has one pattern
-/// rather than two, and a future bridge server can run this reduction rather
-/// than a second one written to match it.
+/// Applies the Rust decision to Swift's session ID, typed diagnostics and payloads.
 public enum ChannelReducer {
     public static func reduce(_ state: inout ChannelState, _ input: ChannelInput) -> [ChannelEffect] {
-        // A stopped channel stays stopped. Answering inputs after failing would
-        // keep a dead session looking alive, and the driver's in-flight reads
-        // do not all stop the instant it decides to.
         guard !state.phase.isTerminal else { return [] }
 
         switch input {
-        case .disconnect:
-            state.stop(.closed)
-            return [.finished]
-
-        case let .failed(failure):
-            return state.failed(failure)
-
-        case .retry:
-            return state.retry()
-
-        case .connect:
-            return state.connect()
-
-        case .registered:
-            return state.registered()
-
-        case let .streamOpened(status, initialResponse):
-            return state.streamOpened(status: status, initialResponse: initialResponse)
-
         case let .body(data):
-            return state.received(data)
-
+            return state.receive(data)
+        case let .streamOpened(status, initialResponse):
+            return state.open(status: status, initialResponse: initialResponse)
+        case let .failed(failure):
+            return state.transition(KIBBLE_CHANNEL_FAILURE, failure: failure)
+        case .connect:
+            return state.transition(KIBBLE_CHANNEL_CONNECT)
+        case .registered:
+            return state.transition(KIBBLE_CHANNEL_REGISTERED)
         case .bodyEnded:
-            return state.bodyEnded()
+            return state.transition(KIBBLE_CHANNEL_BODY_ENDED)
+        case .retry:
+            return state.transition(KIBBLE_CHANNEL_RETRY)
+        case .disconnect:
+            return state.transition(KIBBLE_CHANNEL_DISCONNECT)
         }
     }
 }
 
-// MARK: - Transitions
-
 private extension ChannelState {
-    mutating func stop(_ phase: ChannelPhase) {
-        self.phase = phase
-        parser = ChunkParser()
+    var snapshot: KibbleChannelSnapshot {
+        KibbleChannelSnapshot(aid: Int64(highestProcessedAid), attempt: Int64(attempt), phase: phase.native)
     }
 
-    mutating func reopen(sid: String) {
-        phase = .reopening(sid: sid)
-        parser = ChunkParser()
+    mutating func transition(_ tag: Int, failure: ChannelFailure? = nil) -> [ChannelEffect] {
+        let command = KibbleChannelCommand(
+            failure: failure?.native ?? KibbleChannelFailureFacts(), tag: UInt8(tag), identity: 0
+        )
+        return apply(kibble_channel_advance(snapshot, command), detail: failure)
     }
 
-    /// A stream that actually opened.
-    ///
-    /// Deliberately does **not** clear `attempt`. A stream that opens has
-    /// proved only that register and handshake answered; the body can still
-    /// die a millisecond later, and clearing the budget here meant that
-    /// failure mode retried without limit. `bodyEnded()` is where the budget
-    /// is earned back - see `ChannelState.attempt`.
-    mutating func listen(sid: String) {
-        phase = .listening(sid: sid)
-    }
-
-    /// Single-flight. Two SIDs on one account is a way to have events delivered
-    /// to the one nobody is reading.
-    mutating func connect() -> [ChannelEffect] {
-        guard case .idle = phase else { return [] }
-        phase = .registering
-        return [.register]
-    }
-
-    mutating func registered() -> [ChannelEffect] {
-        guard case .registering = phase else { return [] }
-        phase = .handshaking
-        return [.handshake]
-    }
-
-    /// The end of a body is ordinary: the poll closes on its own within seconds
-    /// of the handshake (§3.5). A client that read it as a failure would see one
-    /// handshake and conclude nothing was arriving.
-    ///
-    /// It is also the only evidence the channel is genuinely working, so this
-    /// is where the retry budget is cleared. See `ChannelState.attempt`.
-    mutating func bodyEnded() -> [ChannelEffect] {
-        guard let sid = phase.sid else { return [] }
-        attempt = 0
-        reopen(sid: sid)
-        return [.reopen(sid: sid, aid: highestProcessedAid)]
-    }
-
-    mutating func streamOpened(status: Int, initialResponse: String?) -> [ChannelEffect] {
-        // Routed through `failed(_:)` rather than stopped directly: a
-        // handshake or reopen answering with an unexpected status is where
-        // `.unexpectedStatus` actually originates in production (`ChannelSession
-        // .openStream` feeds every stream response through `.streamOpened`,
-        // never through a raw `.failed(.unexpectedStatus(_))` input), so this
-        // is the one place that must honour `isRecoverable` for a 400 to
-        // reconnect rather than merely being classified recoverable in theory.
-        guard status == 200 else {
-            return failed(.unexpectedStatus(status))
+    mutating func open(status: Int, initialResponse: String?) -> [ChannelEffect] {
+        let incoming = status == 200 ? initialResponse.flatMap {
+            try? ChannelChunk.sid(inInitialResponse: $0)
+        } : nil
+        let identity = if let incoming {
+            incoming == phase.sid ? KIBBLE_CHANNEL_SESSION_CONTINUES : KIBBLE_CHANNEL_SESSION_NEW
+        } else {
+            initialResponse == nil ? KIBBLE_CHANNEL_HEADER_MISSING : KIBBLE_CHANNEL_HEADER_INVALID
         }
-
-        // A reopen usually carries no new SID and simply continues.
-        guard let initialResponse else {
-            guard case let .reopening(sid) = phase else {
-                // A handshake that answered 200 and named no session. On this
-                // protocol a failure is routinely a 200, so the status was
-                // never the thing to read.
-                stop(.failed(.noSessionIdentifier))
-                return [.report(.noSessionIdentifier), .finished]
-            }
-            listen(sid: sid)
-            return []
-        }
-
-        let sid: String
-        do {
-            sid = try ChannelChunk.sid(inInitialResponse: initialResponse)
-        } catch {
-            stop(.failed(.noSessionIdentifier))
-            return [.report(.noSessionIdentifier), .finished]
-        }
-
-        // An unchanged SID on a reopen is just the stream continuing.
-        if phase.sid == sid {
-            listen(sid: sid)
-            return []
-        }
-
-        // A new session numbers its arrays from scratch; carrying the old
-        // watermark over would ask it to skip past events it has not sent.
-        highestProcessedAid = 0
-        listen(sid: sid)
-        // X-HTTP-Initial-Response upgrades this request to the backchannel.
-        // Opening a second RID=rpc GET competes with the stream being read.
-        // The current WebChannel client keeps this stream and only posts the ping.
-        return [.sendInitialPing(sid: sid, aid: 0)]
+        let command = KibbleChannelCommand(
+            failure: KibbleChannelFailureFacts(
+                status: Int64(status), kind: UInt8(KIBBLE_CHANNEL_HTTP_STATUS)
+            ),
+            tag: UInt8(KIBBLE_CHANNEL_STREAM_OPENED), identity: UInt8(identity)
+        )
+        return apply(kibble_channel_advance(snapshot, command), sid: incoming)
     }
 
-    mutating func received(_ data: Data) -> [ChannelEffect] {
+    mutating func receive(_ data: Data) -> [ChannelEffect] {
         guard case .listening = phase else { return [] }
-
-        let payloads: [String]
+        let arrays: [ChannelArray]
         do {
-            payloads = try parser.chunks(from: data)
+            arrays = try parser.chunks(from: data).flatMap { try ChannelChunk.arrays(in: $0) }
         } catch {
-            return fail(.malformedChunk(String(describing: error)))
-        }
-        guard !payloads.isEmpty else { return [] }
-
-        var arrays: [ChannelArray] = []
-        for payload in payloads {
-            do {
-                arrays += try ChannelChunk.arrays(in: payload)
-            } catch {
-                return fail(.malformedChunk(String(describing: error)))
-            }
+            return transition(KIBBLE_CHANNEL_FAILURE, failure: .malformedChunk(String(describing: error)))
         }
         guard !arrays.isEmpty else { return [] }
-
-        return deliverUntilControl(arrays)
-    }
-
-    mutating func deliverUntilControl(_ arrays: [ChannelArray]) -> [ChannelEffect] {
-        var delivered: [ChannelArray] = []
-        for array in arrays {
-            let control: ChannelFailure? = switch array.data {
-            case .array([.string("close")]): .serverClosed
-            case .array([.string("stop")]): .serverStopped
-            default: nil
-            }
-            if let control {
-                let prefix: [ChannelEffect] = delivered.isEmpty ? [] : [.deliver(delivered)]
-                return prefix + failed(control)
-            }
-            highestProcessedAid = max(highestProcessedAid, array.aid)
-            delivered.append(array)
+        let state = snapshot
+        let decision = arrays.map(\.native).withUnsafeBufferPointer { entries in
+            kibble_channel_receive(state, entries.baseAddress, entries.count)
         }
-        return [.deliver(delivered)]
+        return apply(decision, arrays: arrays)
     }
 
-    mutating func fail(_ failure: ChannelFailure) -> [ChannelEffect] {
-        stop(.failed(failure))
-        return [.report(failure), .finished]
-    }
-
-    /// Recoverable failures no longer stop.
-    ///
-    /// The bound this replaced was four attempts over roughly eight seconds,
-    /// reset only by `bodyEnded()`. Any outage longer than that was permanent
-    /// until relaunch, which is the bug the owner reported from a live run.
-    ///
-    /// **The anti-hammering intent survives.** `attempt` still only resets on
-    /// a clean body end, so the backoff still grows to `RetryPolicy`'s
-    /// 32-second ceiling and stays there - under two requests a minute. The
-    /// incident `attempt`'s doc comment records was ~5 a second, and its cause
-    /// was resetting on stream-*open*, which is separately fixed.
-    ///
-    /// Every recoverable class still shares one counter - `attempt` does not
-    /// reset when the failure's shape changes - because the counter exists to
-    /// cap total request pressure on a possibly-dead account, not to give each
-    /// failure shape its own quota. See `ChannelFailure.isRecoverable` for
-    /// which classes those are and why, including 429 and 5xx.
-    ///
-    /// `.notConnectedToInternet` gets `.awaitNetwork` instead: zero requests
-    /// while the device knows it is offline, and recovery the moment it is not.
-    mutating func failed(_ failure: ChannelFailure) -> [ChannelEffect] {
-        guard failure.isRecoverable else { return fail(failure) }
-        attempt += 1
-        phase = .reconnecting(attempt: attempt)
-        parser = ChunkParser()
-        if case .transport(.notConnectedToInternet) = failure {
-            return [.awaitNetwork(attempt: attempt)]
+    mutating func apply(
+        _ decision: KibbleChannelDecision,
+        sid: String? = nil, detail: ChannelFailure? = nil, arrays: [ChannelArray] = []
+    ) -> [ChannelEffect] {
+        let session = sid ?? phase.sid
+        let failure = decision.failure.typed(detail: detail)
+        highestProcessedAid = Int(decision.state.aid)
+        attempt = Int(decision.state.attempt)
+        if decision.reset_framing != 0 {
+            parser = ChunkParser()
         }
-        return [.reconnect(attempt: attempt, failure: failure == .serverClosed ? failure : nil)]
+        phase = ChannelPhase(native: decision.state.phase, sid: session, attempt: attempt, failure: failure)
+        let effects = decision.lifecycleEffects(sid: session, failure: failure)
+        guard decision.delivered > 0 else { return effects }
+        return [.deliver(Array(arrays.prefix(decision.delivered)))] + effects
+    }
+}
+
+private extension KibbleChannelDecision {
+    func lifecycleEffects(sid: String?, failure: ChannelFailure?) -> [ChannelEffect] {
+        switch Int(effect) {
+        case KIBBLE_CHANNEL_REGISTER: [.register]
+        case KIBBLE_CHANNEL_HANDSHAKE: [.handshake]
+        case KIBBLE_CHANNEL_INITIAL_PING: [.sendInitialPing(sid: sid.requiredSID, aid: 0)]
+        case KIBBLE_CHANNEL_REOPEN: [.reopen(sid: sid.requiredSID, aid: Int(state.aid))]
+        case KIBBLE_CHANNEL_RECONNECT: [.reconnect(attempt: Int(state.attempt), failure: failure)]
+        case KIBBLE_CHANNEL_WAIT_FOR_NETWORK: [.awaitNetwork(attempt: Int(state.attempt))]
+        case KIBBLE_CHANNEL_TERMINATE: [.report(failure.requiredFailure), .finished]
+        case KIBBLE_CHANNEL_FINISH: [.finished]
+        default: []
+        }
+    }
+}
+
+private extension ChannelPhase {
+    var native: UInt8 {
+        let tag = switch self {
+        case .idle: KIBBLE_CHANNEL_IDLE
+        case .registering: KIBBLE_CHANNEL_REGISTERING
+        case .handshaking: KIBBLE_CHANNEL_HANDSHAKING
+        case .listening: KIBBLE_CHANNEL_LISTENING
+        case .reopening: KIBBLE_CHANNEL_REOPENING
+        case .reconnecting: KIBBLE_CHANNEL_RECONNECTING
+        case .failed: KIBBLE_CHANNEL_FAILED
+        case .closed: KIBBLE_CHANNEL_CLOSED
+        }
+        return UInt8(tag)
     }
 
-    mutating func retry() -> [ChannelEffect] {
-        guard case .reconnecting = phase else { return [] }
-        phase = .registering
-        return [.register]
+    init(native: UInt8, sid: String?, attempt: Int, failure: ChannelFailure?) {
+        self = switch Int(native) {
+        case KIBBLE_CHANNEL_IDLE: .idle
+        case KIBBLE_CHANNEL_REGISTERING: .registering
+        case KIBBLE_CHANNEL_HANDSHAKING: .handshaking
+        case KIBBLE_CHANNEL_LISTENING: .listening(sid: sid.requiredSID)
+        case KIBBLE_CHANNEL_REOPENING: .reopening(sid: sid.requiredSID)
+        case KIBBLE_CHANNEL_RECONNECTING: .reconnecting(attempt: attempt)
+        case KIBBLE_CHANNEL_FAILED: .failed(failure.requiredFailure)
+        default: .closed
+        }
+    }
+}
+
+private extension Optional where Wrapped == String {
+    var requiredSID: String {
+        guard let self else { preconditionFailure("A live channel requires its session ID") }
+        return self
+    }
+}
+
+private extension Optional where Wrapped == ChannelFailure {
+    var requiredFailure: ChannelFailure {
+        guard let self else { preconditionFailure("A failed channel requires its failure") }
+        return self
+    }
+}
+
+private extension ChannelArray {
+    var native: KibbleChannelEntry {
+        let control = switch data {
+        case .array([.string("close")]): KIBBLE_CHANNEL_CLOSE_CONTROL
+        case .array([.string("stop")]): KIBBLE_CHANNEL_STOP_CONTROL
+        default: KIBBLE_CHANNEL_DATA
+        }
+        return KibbleChannelEntry(aid: Int64(aid), control: UInt8(control))
+    }
+}
+
+private extension KibbleChannelFailureFacts {
+    func typed(detail: ChannelFailure?) -> ChannelFailure? {
+        switch Int(kind) {
+        case KIBBLE_CHANNEL_HTTP_STATUS: .unexpectedStatus(Int(status))
+        case KIBBLE_CHANNEL_SERVER_CLOSE: .serverClosed
+        case KIBBLE_CHANNEL_SERVER_STOP: .serverStopped
+        case KIBBLE_CHANNEL_MISSING_SID: .noSessionIdentifier
+        case KIBBLE_CHANNEL_MALFORMED, KIBBLE_CHANNEL_TRANSPORT, KIBBLE_CHANNEL_OFFLINE: detail
+        default: nil
+        }
     }
 }

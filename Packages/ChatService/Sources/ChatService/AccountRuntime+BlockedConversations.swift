@@ -4,7 +4,7 @@ import Foundation
 
 extension AccountRuntime {
     func dispatchBlockedConversations(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         guard capabilities.canManageBlockedConversations else { throw ServiceFailure.unsupportedOperation }
         let value: JSONValue

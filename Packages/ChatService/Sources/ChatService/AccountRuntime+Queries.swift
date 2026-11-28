@@ -6,7 +6,7 @@ extension AccountRuntime {
     func dispatchQueries(
         _ request: ServiceRequest,
         backend: any ChatBackend,
-        epoch: UUID
+        epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         switch request.operation {
         case ReadCallHistory.operation:
@@ -61,7 +61,7 @@ extension AccountRuntime {
     }
 
     private func getCallAvailability(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         guard request.operation == GetCallAvailability.operation else {
             throw ServiceFailure.unsupportedOperation
@@ -78,7 +78,7 @@ extension AccountRuntime {
         return try ServiceCodec.value(value)
     }
 
-    private func readCallHistory(_ request: ServiceRequest, epoch: UUID) throws -> JSONValue {
+    private func readCallHistory(_ request: ServiceRequest, epoch: RuntimeEpoch) throws -> JSONValue {
         let payload = try request.decodePayload(ReadCallHistory.self)
         guard let history = storage as? any ServiceCallHistoryStorage else {
             throw ServiceFailure.unsupportedOperation

@@ -3,8 +3,9 @@ import ChatKit
 import ChatService
 import Foundation
 import LocalBridgeBackend
+import Observation
 
-/// Native presentation and hardware ports for exactly one provider generation.
+/// Native presentation and hardware ports for one account binding.
 @MainActor
 final class NativeAccountCallBinding {
     /// Saved devices are this Mac's, shared by every account's calls.
@@ -43,30 +44,59 @@ final class NativeAccountCallBinding {
     func retire() async {
         admissionOwner = nil
         confirmAdmission = { _ in false }
-        clearMedia()
         video.isAvailable = false
+        await retireMedia()
+    }
+
+    /// A hosted call drains media and custody while its account can still
+    /// present a terminal window or prepare the next call.
+    func retireMedia() async {
+        clearMedia()
         diagnostics.install(nil)
         await signIn.invalidate()
     }
 }
 
 @MainActor
+@Observable
 final class NativeAccountCallBindings {
-    private struct Entry {
+    private struct Key: Hashable {
+        let account: ConnectedAccountID
         let revision: ServiceAccountRevision
+    }
+
+    private struct Entry {
         weak var binding: NativeAccountCallBinding?
     }
 
-    private var entries: [ConnectedAccountID: Entry] = [:]
+    private var entries: [Key: Entry] = [:]
 
     func install(_ binding: NativeAccountCallBinding, for account: AccountRecord) {
+        install(binding, account: account.id, revision: account.currentRevision)
+    }
+
+    func install(
+        _ binding: NativeAccountCallBinding, account: ConnectedAccountID, revision: ServiceAccountRevision
+    ) {
         entries = entries.filter { $0.value.binding != nil }
-        entries[account.id] = Entry(revision: account.currentRevision, binding: binding)
+        entries[Key(account: account, revision: revision)] = Entry(binding: binding)
+    }
+
+    func hostedBinding(
+        account: ConnectedAccountID, revision: ServiceAccountRevision
+    ) -> NativeAccountCallBinding {
+        if let existing = entries[Key(account: account, revision: revision)]?.binding {
+            return existing
+        }
+        let binding = NativeAccountCallBinding()
+        binding.video.isAvailable = true
+        install(binding, account: account, revision: revision)
+        return binding
     }
 
     func binding(for account: AccountSummary) -> NativeAccountCallBinding? {
-        guard entries[account.id]?.revision == account.revision else { return nil }
-        return entries[account.id]?.binding
+        guard let revision = account.revision else { return nil }
+        return entries[Key(account: account.id, revision: revision)]?.binding
     }
 }
 

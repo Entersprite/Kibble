@@ -168,4 +168,21 @@ struct ChunkParserTests {
             try parser.chunks(from: bytes("99999999999999999999999999\n[[0]]"))
         }
     }
+
+    @Test func malformedPayloadThrowsWithoutConsumingFollowingBytes() {
+        var parser = ChunkParser()
+        let invalidTail = bytes("1\n😀5\n[[1]]")
+        #expect(throws: ChunkParserError.invalidPayloadEncoding) {
+            try parser.chunks(from: bytes("5\n[[0]]") + invalidTail)
+        }
+        #expect(parser.bufferedByteCount == invalidTail.count)
+    }
+
+    @Test func copiedParserKeepsIndependentPendingBytes() throws {
+        var parser = ChunkParser()
+        #expect(try parser.chunks(from: bytes("2\n[")).isEmpty)
+        var copy = parser
+        #expect(try parser.chunks(from: bytes("]")) == ["[]"])
+        #expect(try copy.chunks(from: bytes("1")) == ["[1"])
+    }
 }

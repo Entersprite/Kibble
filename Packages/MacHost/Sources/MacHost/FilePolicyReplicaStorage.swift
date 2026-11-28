@@ -20,11 +20,16 @@ struct FilePolicyReplicaStorage: PolicyReplicaStorage {
 }
 
 enum LocalServiceIdentity {
+    static func load(in directory: URL) throws -> ServiceInstanceID {
+        let file = directory.appendingPathComponent("instance.json")
+        return try ServiceCodec.decode(ServiceInfo.self, from: Data(contentsOf: file)).instanceID
+    }
+
     /// Called only under the host's exclusive service-directory lease.
     static func loadOrCreate(in directory: URL) throws -> ServiceInstanceID {
         let file = directory.appendingPathComponent("instance.json")
         if FileManager.default.fileExists(atPath: file.path) {
-            return try ServiceCodec.decode(ServiceInfo.self, from: Data(contentsOf: file)).instanceID
+            return try load(in: directory)
         }
         let id = ServiceInstanceID(UUID().uuidString)
         try ServiceCodec.encode(ServiceInfo(instanceID: id)).write(to: file, options: .atomic)

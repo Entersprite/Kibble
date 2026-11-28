@@ -10,10 +10,9 @@ public extension MeetDeviceSession {
             if let currentName {
                 return currentName
             }
-            let response = try await send(
-                "MeetingHandRaiseService/CreateHandRaise",
-                body: MeetProto.string(1, space.name) + MeetProto.bytes(2, Data())
-            )
+            let response = try await exchangeDevice(.init(.raiseHand)) {
+                MeetProto.string(1, space.name) + MeetProto.bytes(2, Data())
+            }
             let resource = try MeetProto.decode(response.body)
             let name = try MeetProto.text(1, resource)
             guard name.hasPrefix(space.name + "/"), name.utf8.count <= 512 else {
@@ -37,13 +36,13 @@ public extension MeetDeviceSession {
         try begin()
         defer { busy = false }
         guard mediaConnected, device?.joinState == 1 else { throw MeetDeviceSessionError.notJoined }
-        _ = try await send("MeetingHandRaiseService/ClearHandRaises", body: MeetProto.string(1, space.name))
+        _ = try await exchangeDevice(.init(.clearHands)) { MeetProto.string(1, space.name) }
     }
 
     private func deleteHand(_ name: String) async throws {
         guard name.hasPrefix(space.name + "/"), name.utf8.count <= 512 else {
             throw MeetCallWire.WireError.invalidIdentifier
         }
-        _ = try await send("MeetingHandRaiseService/DeleteHandRaise", body: MeetProto.string(1, name))
+        _ = try await exchangeDevice(.init(.lowerHand(name: name))) { MeetProto.string(1, name) }
     }
 }

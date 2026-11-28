@@ -1,12 +1,36 @@
 import ChatAPI
 import ChatKit
+import ChatPersistence
 import ChatService
-import ChatServiceStorage
+@testable import ChatServiceStorage
 import Foundation
+import GRDB
 import Testing
 
 struct StorageTests {
     let account = ConnectedAccountID("test-account")
+
+    @Test func serviceAndReplicaProjectionSchemasStayCompatible() throws {
+        let replica = try DatabaseQueue()
+        _ = try ChatStore(replica)
+        let service = try SQLiteAccountStorage(account: account, path: ":memory:")
+        let canonical = try projectionSchema(replica)
+        let deployed = try projectionSchema(service.database)
+        #expect(deployed == canonical)
+    }
+
+    private func projectionSchema(_ writer: DatabaseQueue) throws -> [String] {
+        try writer.read { db in
+            let schema = try String.fetchAll(db, sql: """
+                SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'service%'
+                ORDER BY name
+                """)
+            let migrations = try String.fetchAll(
+                db, sql: "SELECT identifier FROM grdb_migrations ORDER BY identifier"
+            )
+            return schema.map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") } + migrations
+        }
+    }
 
     @Test func journalResyncAndRestartKeepAStableStream() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

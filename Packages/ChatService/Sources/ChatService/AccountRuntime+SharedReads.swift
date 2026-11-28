@@ -35,7 +35,7 @@ struct AccountReadState {
 
 extension AccountRuntime {
     func fetchWorld(
-        backend: any ChatBackend, epoch: UUID, maximumAge: TimeInterval = 0
+        backend: any ChatBackend, epoch: RuntimeEpoch, maximumAge: TimeInterval = 0
     ) async throws -> [Conversation] {
         try checkEpoch(epoch)
         guard maximumAge.isFinite, (0 ... 300).contains(maximumAge) else {
@@ -59,7 +59,7 @@ extension AccountRuntime {
         return try await pending.value()
     }
 
-    func readWorld(backend: any ChatBackend, epoch: UUID, job: UUID) async throws -> [Conversation] {
+    func readWorld(backend: any ChatBackend, epoch: RuntimeEpoch, job: UUID) async throws -> [Conversation] {
         defer {
             reads.directoryJobs[job] = nil
             if reads.directory?.id == job {
@@ -78,7 +78,7 @@ extension AccountRuntime {
     /// queued read it joins, goes ahead of background provider work.
     func fetchMessages(
         in conversation: Conversation.ID, before: Message.ID?, thread: MessageThread.ID? = nil,
-        backend: any ChatBackend, epoch: UUID, interactive: Bool = false
+        backend: any ChatBackend, epoch: RuntimeEpoch, interactive: Bool = false
     ) async throws -> MessagePage {
         try checkEpoch(epoch)
         guard interactive else {
@@ -95,7 +95,7 @@ extension AccountRuntime {
 
     private func sharedHistory(
         in conversation: Conversation.ID, before: Message.ID?, thread: MessageThread.ID?,
-        backend: any ChatBackend, epoch: UUID
+        backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> MessagePage {
         try checkEpoch(epoch)
         let key = HistoryReadKey(
@@ -115,7 +115,7 @@ extension AccountRuntime {
     }
 
     private func readHistory(
-        _ key: HistoryReadKey, backend: any ChatBackend, epoch: UUID, job: UUID
+        _ key: HistoryReadKey, backend: any ChatBackend, epoch: RuntimeEpoch, job: UUID
     ) async throws -> MessagePage {
         defer {
             if reads.histories[key]?.id == job {
@@ -127,7 +127,7 @@ extension AccountRuntime {
         )
     }
 
-    func fetchFollowedThreads(backend: any ChatBackend, epoch: UUID) async throws -> [Message] {
+    func fetchFollowedThreads(backend: any ChatBackend, epoch: RuntimeEpoch) async throws -> [Message] {
         try checkEpoch(epoch)
         let version = FollowedReadVersion(world: historyWorldVersion, conversations: historyVersions)
         if let pending = reads.followed, reads.followedVersion == version {
@@ -144,7 +144,9 @@ extension AccountRuntime {
         return try await pending.value()
     }
 
-    private func readFollowed(backend: any ChatBackend, epoch: UUID, job: UUID) async throws -> [Message] {
+    private func readFollowed(
+        backend: any ChatBackend, epoch: RuntimeEpoch, job: UUID
+    ) async throws -> [Message] {
         defer {
             reads.followedJobs[job] = nil
             if reads.followed?.id == job {

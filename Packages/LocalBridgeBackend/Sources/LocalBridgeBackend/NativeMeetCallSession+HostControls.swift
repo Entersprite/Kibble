@@ -65,151 +65,91 @@ extension NativeMeetCallSession {
         }
     }
 
-    private func decodeHostSettings(_ space: Data) -> CallHostSettings? {
-        MeetActivityWire.hostSettings(in: space).map {
-            CallHostSettings(
-                managementEnabled: $0.managementEnabled,
-                reactionsAllowed: $0.reactionsAllowed,
-                chatMessagesAllowed: MeetActivityWire.chatSendingPolicy(in: space, includingDefault: true),
-                screenSharingAllowed: MeetActivityWire.screenSharingPolicy(in: space),
-                microphoneAllowed: MeetActivityWire.microphonePolicy(in: space),
-                cameraAllowed: MeetActivityWire.cameraPolicy(in: space),
-                joiningBeforeHostAllowed: MeetActivityWire.joiningBeforeHostAllowed(in: space),
-                waitingRoomEnabled: MeetActivityWire.waitingRoomEnabled(in: space),
-                meetingAccess: MeetActivityWire.meetingAccessPreset(in: space).map { preset in
-                    CallMeetingAccess(
-                        preset: preset.rawValue,
-                        availablePresets: MeetActivityWire.availableMeetingAccessPresets(in: space)
-                            .map(\.rawValue),
-                        joinRequestsAllowed: MeetActivityWire.joinRequestsAllowed(in: space)
-                    )
-                }
-            )
-        }
+    private func hostSettings(_ policy: MeetHostPolicy.Observation) -> CallHostSettings? {
+        guard let management = policy.management, let locked = policy.reactionsLocked else { return nil }
+        return CallHostSettings(
+            managementEnabled: management, reactionsAllowed: !locked,
+            chatMessagesAllowed: policy.chatWithDefault, screenSharingAllowed: policy.screen,
+            microphoneAllowed: policy.microphone, cameraAllowed: policy.camera,
+            joiningBeforeHostAllowed: policy.joiningBeforeHost, waitingRoomEnabled: policy.waitingRoom,
+            meetingAccess: policy.preset.map { preset in
+                CallMeetingAccess(
+                    preset: preset.rawValue, availablePresets: policy.availablePresets.map(\.rawValue),
+                    joinRequestsAllowed: policy.joinRequests
+                )
+            }
+        )
     }
 
     func reconcileHostControls(_ snapshot: MeetActivityCollections.Snapshot) {
         defer { reconcileWaitingParticipants(snapshot.devices) }
-        reconcileContinuousChat(snapshot)
+        let policy = snapshot.space.map(MeetHostPolicy.observe)
+        reconcileContinuousChat(snapshot, group: policy?.continuousChat)
         reconcileSharedPinGrant(snapshot.hostAccess)
         reconcileWaitingRoomChatGrant(snapshot.hostAccess)
         if let access = snapshot.hostAccess,
-           hostControls.removalGrant.map({
-               access.version > $0.version || (access.version == $0.version && !access.canRemoveParticipants)
-           }) ?? true {
+           MeetHostPolicy.acceptsGrant(
+               previous: hostControls.removalGrant?.version, version: access.version,
+               enabled: access.canRemoveParticipants
+           ) {
             hostControls.removalGrant = (access.version, access.canRemoveParticipants)
         }
-        if let access = snapshot.hostAccess,
-           hostControls.access.map({
-               access.version > $0.version || (access.version == $0.version
-                   && (!access.canManage || ($0.role == .host && access.role == .cohost)))
-           }) ?? true {
+        if let access = snapshot.hostAccess, MeetHostPolicy.acceptsRole(
+            previous: hostControls.access,
+            observed: access
+        ) {
             hostControls.access = access
         }
-        guard let version = snapshot.versions[1], let space = snapshot.space,
+        guard let version = snapshot.versions[1], let policy,
               activityVersions[1].map({ version > $0 }) ?? true else { return }
-        hostControls.settings = decodeHostSettings(space)
-        hostControls.waitingRoomEnabled = MeetActivityWire.waitingRoomEnabled(in: space)
-        hostControls.savedJoiningBeforeHostAllowed = MeetActivityWire.joiningBeforeHostAllowed(
-            in: space,
-            saved: true
-        )
-        hostControls.savedAccessPreset = MeetActivityWire.meetingAccessPreset(in: space, saved: true)
-        hostControls.savedJoinRequestsAllowed = MeetActivityWire.joinRequestsAllowed(in: space, saved: true)
-        hostControls.activeChatMessagesAllowed = MeetActivityWire.chatSendingPolicy(in: space)
-        hostControls.savedChatMessagesAllowed = MeetActivityWire.chatSendingPolicy(in: space, saved: true)
-        if let allowed = MeetActivityWire.screenSharingPolicy(in: space) {
+        hostControls.settings = hostSettings(policy)
+        hostControls.waitingRoomEnabled = policy.waitingRoom
+        hostControls.savedJoiningBeforeHostAllowed = policy.savedJoiningBeforeHost
+        hostControls.savedAccessPreset = policy.savedPreset
+        hostControls.savedJoinRequestsAllowed = policy.savedJoinRequests
+        hostControls.activeChatMessagesAllowed = policy.chat
+        hostControls.savedChatMessagesAllowed = policy.savedChat
+        hostControls.savedScreenSharingAllowed = policy.savedScreen
+        if let allowed = policy.screen {
             hostControls.activeScreenSharingAllowed = allowed
         }
-        hostControls.savedScreenSharingAllowed = MeetActivityWire.screenSharingPolicy(in: space, saved: true)
-        if let allowed = MeetActivityWire.microphonePolicy(in: space) {
+        if let allowed = policy.microphone {
             hostControls.activeMicrophoneAllowed = allowed
         }
-        if let allowed = MeetActivityWire.cameraPolicy(in: space) {
+        if let allowed = policy.camera {
             hostControls.activeCameraAllowed = allowed
         }
-        if let settings = hostControls.settings {
-            hostControls.reactionsLocked = !settings.reactionsAllowed
-        } else if let info = try? MeetActivityCollections.bytes(6, space),
-                  let settings = try? MeetActivityCollections.bytes(11, info) {
-            hostControls.reactionsLocked = MeetActivityCollections.number(9, settings) == 1
+        if let locked = policy.reactionsLocked {
+            hostControls.reactionsLocked = locked
         }
+    }
+
+    private var providerPermissions: MeetHostPolicy.Permissions {
+        MeetHostPolicy.permissions(
+            role: hostControls.access?.role,
+            restrictions: .init(
+                chat: hostControls.activeChatMessagesAllowed, legacyLock: activityChatLocked,
+                microphone: hostControls.activeMicrophoneAllowed, camera: hostControls.activeCameraAllowed,
+                screen: hostControls.activeScreenSharingAllowed
+            )
+        )
     }
 
     var canSendMeetingChat: Bool {
-        if hostControls.activeChatMessagesAllowed == false {
-            // The modern hosts-only policy also sets the legacy lock bit.
-            return hostControls.access?.canManage == true
-        }
-        return !activityChatLocked
+        providerPermissions.chat
     }
 
     var canStartPresentation: Bool {
-        hostControls.activeScreenSharingAllowed != false || hostControls.access?.canManage == true
+        providerPermissions.screen
     }
 
     var localCapturePermissions: LocalCapturePermissions {
-        let host = hostControls.access?.canManage == true
+        let permissions = providerPermissions
         return LocalCapturePermissions(
-            microphone: host || hostControls.activeMicrophoneAllowed != false,
-            camera: host || hostControls.activeCameraAllowed != false,
-            screen: canStartPresentation
+            microphone: permissions.microphone,
+            camera: permissions.camera,
+            screen: permissions.screen
         )
-    }
-
-    func availableHostActions() -> [String] {
-        activities.hostSettings = !unavailableActivityFields.contains(1) && hostControls.access?
-            .canManage == true
-            ? hostControls.settings : nil
-        let canRemove = hostControls.removalGrant?.enabled == true
-        var actions = canRemove ? ["removeParticipant", "blockParticipant"] : []
-        if hostControls.access?.canManage == true {
-            actions += ["lowerParticipantHand", "lowerAllHands"]
-        }
-        activities.sharedPinLimit = nil
-        if hostControls.sharedPinGrant?.enabled == true {
-            actions.append("setPinForEveryone")
-            activities.sharedPinLimit = Self.sharedPinLimit
-        }
-        actions += admissionAccess?.actions ?? []
-        if canRemove, hostControls.access?.role == .host {
-            actions.append("sendParticipantToWaitingRoom")
-        }
-        guard let settings = activities.hostSettings else { return actions }
-        let primaryHost = hostControls.access?.role == .host
-        if primaryHost {
-            actions += organizerAdmissionActions(settings)
-        }
-        if settings.managementEnabled || primaryHost {
-            actions += [HostActivity.hostManagement.rawValue, "muteParticipant"]
-        }
-        if settings.managementEnabled {
-            actions += [HostActivity.allowReactions.rawValue, "endConference"]
-            if primaryHost {
-                actions.append("setCohost")
-                actions.append("muteAllParticipants")
-            }
-            let optional: [HostActivity] = [
-                .allowChatMessages, .allowScreenSharing, .allowMicrophone, .allowCamera
-            ]
-            actions += optional.filter { $0.value(in: settings) != nil }.map(\.rawValue)
-        }
-        return actions
-    }
-
-    private func organizerAdmissionActions(_ settings: CallHostSettings) -> [String] {
-        var actions: [String] = []
-        if settings.waitingRoomEnabled != true, settings.joiningBeforeHostAllowed != nil {
-            actions.append(HostActivity.allowJoiningBeforeHost.rawValue)
-        }
-        if let access = settings.meetingAccess,
-           access.availablePresets.contains(where: { $0 != access.preset }) {
-            actions.append("setMeetingAccess")
-        }
-        if settings.meetingAccess?.joinRequestsAllowed != nil {
-            actions.append(HostActivity.allowJoinRequests.rawValue)
-        }
-        return actions
     }
 
     private func verifyHostAction(_ action: String) async throws -> (UInt64, CallHostSettings) {
@@ -222,7 +162,7 @@ extension NativeMeetCallSession {
               access.version == hostControls.access?.version,
               let version = before.versions[1], version == activityVersions[1],
               let space = before.space, let settings = activities.hostSettings,
-              decodeHostSettings(space) == settings,
+              hostSettings(MeetHostPolicy.observe(space)) == settings,
               matchesSavedHostSetting(action, in: space),
               activities.availableActions.contains(action) else {
             throw ChatError.unsupported(capability: "meetingHostControls")
@@ -286,33 +226,33 @@ extension NativeMeetCallSession {
         enabled: Bool,
         settings: CallHostSettings
     ) -> Bool {
-        guard setting.value(in: settings) == enabled else { return false }
-        switch setting {
-        case .allowChatMessages:
-            return hostControls.activeChatMessagesAllowed == enabled
-                && hostControls.savedChatMessagesAllowed == enabled
-        case .allowScreenSharing: return hostControls.savedScreenSharingAllowed == enabled
-        case .allowJoiningBeforeHost: return hostControls.savedJoiningBeforeHostAllowed == enabled
-        case .allowJoinRequests: return hostControls.savedJoinRequestsAllowed == enabled
-        default: return true
-        }
+        MeetHostPolicy.confirms(
+            setting.wireField, enabled: enabled, displayed: setting.value(in: settings),
+            activeChat: hostControls.activeChatMessagesAllowed,
+            saved: .init(
+                chat: hostControls.savedChatMessagesAllowed, screen: hostControls.savedScreenSharingAllowed,
+                joining: hostControls.savedJoiningBeforeHostAllowed,
+                requests: hostControls.savedJoinRequestsAllowed
+            )
+        )
     }
 
     private func matchesSavedHostSetting(_ action: String, in space: Data) -> Bool {
-        switch action {
+        let policy = MeetHostPolicy.observe(space)
+        return switch action {
         case "setMeetingAccess":
-            MeetActivityWire.meetingAccessPreset(in: space, saved: true) == hostControls.savedAccessPreset
+            policy.savedPreset == hostControls.savedAccessPreset
         case HostActivity.allowChatMessages.rawValue:
-            MeetActivityWire.chatSendingPolicy(in: space, saved: true)
+            policy.savedChat
                 == hostControls.savedChatMessagesAllowed
         case HostActivity.allowScreenSharing.rawValue:
-            MeetActivityWire.screenSharingPolicy(in: space, saved: true)
+            policy.savedScreen
                 == hostControls.savedScreenSharingAllowed
         case HostActivity.allowJoiningBeforeHost.rawValue:
-            MeetActivityWire.joiningBeforeHostAllowed(in: space, saved: true) == hostControls
+            policy.savedJoiningBeforeHost == hostControls
                 .savedJoiningBeforeHostAllowed
         case HostActivity.allowJoinRequests.rawValue:
-            MeetActivityWire.joinRequestsAllowed(in: space, saved: true) == hostControls
+            policy.savedJoinRequests == hostControls
                 .savedJoinRequestsAllowed
         default: true
         }

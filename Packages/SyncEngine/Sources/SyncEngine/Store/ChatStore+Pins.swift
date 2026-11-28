@@ -14,13 +14,7 @@ extension ChatStore {
         in conversation: Conversation.ID,
         db: Database
     ) throws {
-        guard pins.messages.count <= 100, pins.members.count <= 512,
-              Set(pins.messages.map(\.id)).count == pins.messages.count,
-              pins.messages.allSatisfy({ $0.conversationID == conversation && !$0.isDeleted })
-        else { throw ChatError.decoding("Invalid pinned message snapshot.") }
-        var saved = pins
-        saved.canModify = false
-        let value = try Wire.json(saved)
+        let value = try messagePinSnapshotColumn(pins, in: conversation)
         guard value.utf8.count <= 2 * 1024 * 1024 else {
             throw ChatError.decoding("Pinned message snapshot is too large.")
         }
@@ -30,6 +24,18 @@ extension ChatStore {
         ON CONFLICT(conversationID) DO UPDATE SET value = excluded.value
         WHERE value <> excluded.value
         """, arguments: [conversation.rawValue, value, conversation.rawValue])
+    }
+
+    public static func messagePinSnapshotColumn(
+        _ pins: PinnedMessages, in conversation: Conversation.ID
+    ) throws -> String {
+        guard pins.messages.count <= 100, pins.members.count <= 512,
+              Set(pins.messages.map(\.id)).count == pins.messages.count,
+              pins.messages.allSatisfy({ $0.conversationID == conversation && !$0.isDeleted })
+        else { throw ChatError.decoding("Invalid pinned message snapshot.") }
+        var saved = pins
+        saved.canModify = false
+        return try Wire.json(saved)
     }
 
     static func fetchMessagePins(_ db: Database, in conversation: Conversation.ID) throws -> PinnedMessages? {
@@ -83,11 +89,11 @@ public extension ChatStore {
 
 extension ChatStore {
     static func appendPinSnapshots(
-        _ db: Database, to events: inout [ChatEvent], budget: inout Int,
-        preferred: Set<Conversation.ID>
+        to events: inout [ChatEvent], budget: inout Int, preferred: Set<Conversation.ID>,
+        cachedPins: (Conversation.ID) throws -> PinnedMessages?
     ) throws {
         for conversation in preferred.sorted(by: { $0.rawValue < $1.rawValue }) {
-            guard let pins = try fetchMessagePins(db, in: conversation) else { continue }
+            guard let pins = try cachedPins(conversation) else { continue }
             let event = ChatEvent.messagePinsLoaded(conversationID: conversation, pins: pins)
             let size = try Wire.json(event).utf8.count
             if size <= budget {

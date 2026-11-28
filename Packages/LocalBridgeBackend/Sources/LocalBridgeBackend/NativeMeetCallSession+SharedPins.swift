@@ -5,9 +5,10 @@ extension NativeMeetCallSession {
     static let sharedPinLimit = 3
 
     func reconcileSharedPinGrant(_ grant: MeetActivityCollections.HostAccess?) {
-        guard let grant, hostControls.sharedPinGrant.map({
-            grant.version > $0.version || (grant.version == $0.version && !grant.canPinForEveryone)
-        }) ?? true else { return }
+        guard let grant, MeetHostPolicy.acceptsGrant(
+            previous: hostControls.sharedPinGrant?.version,
+            version: grant.version, enabled: grant.canPinForEveryone
+        ) else { return }
         hostControls.sharedPinGrant = (grant.version, grant.canPinForEveryone)
     }
 

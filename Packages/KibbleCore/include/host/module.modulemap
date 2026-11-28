@@ -1,0 +1,4 @@
+module KibbleHostFFI {
+    header "KibbleHostFFI.h"
+    export *
+}

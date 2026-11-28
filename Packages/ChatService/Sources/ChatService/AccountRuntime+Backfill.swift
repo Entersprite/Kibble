@@ -27,7 +27,7 @@ extension AccountRuntime {
         }
     }
 
-    private func backfillMentions(backend: any ChatBackend, epoch: UUID, replay: Bool) async {
+    private func backfillMentions(backend: any ChatBackend, epoch: RuntimeEpoch, replay: Bool) async {
         do {
             let rows = try storage.conversations()
             let eligible = MentionBackfill.candidates(in: rows, now: now())
@@ -66,7 +66,7 @@ extension AccountRuntime {
     }
 
     private func backfillHistory(
-        _ id: Conversation.ID, head: MentionBackfillHead?, backend: any ChatBackend, epoch: UUID
+        _ id: Conversation.ID, head: MentionBackfillHead?, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async -> Int {
         do {
             try checkEpoch(epoch)

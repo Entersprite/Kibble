@@ -7,9 +7,16 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
+prepare_rust() {
+    ./scripts/build-rust-core.sh || return 1
+    if [[ "$(uname -s)" != Darwin ]]; then
+        export PKG_CONFIG_PATH="$PWD/Packages/GChatBridgeCore/Artifacts/native:$PWD/Packages/ChatService/Artifacts/native:$PWD/Packages/ChatService/Artifacts/Storage/native${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    fi
+}
+
 # A mode is explicit even if the caller inherited an opted-in environment.
 case "${1:-}" in
-    --ui) shift; exec python3 -B scripts/visible-ui-tests.py "$@" ;;
+    --ui) shift; prepare_rust || exit 1; exec python3 -B scripts/visible-ui-tests.py "$@" ;;
     --all)
         shift
         result=0
@@ -30,6 +37,9 @@ export KIBBLE_VISIBLE_UI_TESTS=0
 echo "Quiet checks: visible UI tests are disabled; run $0 --ui for those or --all for both."
 
 fail=0
+prepare_rust || exit 1
+echo "Rust core tests:"
+cargo test --locked --all-features --manifest-path Packages/KibbleCore/Cargo.toml || fail=1
 pass() { printf '  \033[32mok\033[0m   %s\n' "$1"; }
 note() { printf '  \033[31mFAIL\033[0m %s\n' "$1" >&2; fail=1; }
 

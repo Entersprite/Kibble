@@ -1,13 +1,12 @@
 import AppCore
 import ChatAPI
 import ChatKit
-import ChatService
 import Foundation
 import InProcessChatTransport
 import ServiceClient
 
 extension SystemAccountHost {
-    func loadDefaults(service: ChatService) async {
+    func loadDefaults(service: any ServiceEndpoint) async {
         globalSidebar = AppEnvironment.globalSidebar(in: settingsPreferences)
         let model = DefaultPolicyModel(client: workspaceClient(service: service))
         defaultPolicy = model
@@ -19,7 +18,7 @@ extension SystemAccountHost {
             UserDefaults(suiteName: "com.entersprite.kibble.multi-account-fixture")!
     }
 
-    func workspaceClient(service: ChatService) -> AccountClient {
+    func workspaceClient(service: any ServiceEndpoint) -> AccountClient {
         AccountClient(transport: InProcessChatTransport(endpoint: service, context: ServiceSessionContext(
             principalID: principalID, deviceID: deviceID, sessionID: ClientSessionID(UUID().uuidString),
             accounts: [], hasAllAccountAccess: true, canLinkAccounts: usesGoogleAccounts

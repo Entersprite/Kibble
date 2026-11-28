@@ -41,6 +41,7 @@ public actor KeychainCredentialStore: CredentialStore {
     private let account: String
     private let expectedGeneration: String?
     private var retired = false
+    var nativeProviderLease: NativeProviderLease?
 
     public init(
         storage: any SecretStorage, legacyStorage: (any SecretStorage)? = nil,
@@ -97,6 +98,7 @@ public actor KeychainCredentialStore: CredentialStore {
     public func store(_ session: StoredSession) async throws {
         guard !retired, expectedGeneration == nil else { throw SessionCustodyError.sessionChanged }
         try write(CredentialSnapshot(session: session, generation: UUID().uuidString))
+        nativeProviderLease?.invalidate()
     }
 
     /// Installs a verified login in a fresh immutable generation slot. Repeating
@@ -147,6 +149,7 @@ public actor KeychainCredentialStore: CredentialStore {
     /// The old service first: a session left there would come back through
     /// `currentSession()`'s migration on the next launch.
     public func invalidate() async throws {
+        nativeProviderLease?.invalidate()
         try erase()
     }
 
@@ -154,6 +157,7 @@ public actor KeychainCredentialStore: CredentialStore {
     /// retained capture view cannot recreate the item after removal.
     public func retire() throws {
         retired = true
+        nativeProviderLease?.invalidate()
         try erase()
     }
 

@@ -31,6 +31,8 @@ struct ProviderCheckpointTests {
 
     @Test func checkpointFailureRollsBackEveryCanonicalWriteAndJournalEntry() throws {
         let storage = try makeStorage()
+        let device = ServiceDeviceID("device")
+        try storage.initializeNotifications(for: device)
         let original = ProviderEventBatch(
             id: "one",
             events: [.messageReceived(ReconciliationBackend.message)],
@@ -49,7 +51,12 @@ struct ProviderCheckpointTests {
         edited.text = "Edited"
         let batch = ProviderEventBatch(
             id: "two",
-            events: [.messageUpdated(edited)],
+            events: [
+                .messageUpdated(edited),
+                .readStateChanged(
+                    conversationID: edited.conversationID, lastReadAt: edited.createdAt, unread: 0
+                )
+            ],
             previousCheckpoint: first,
             checkpoint: second
         )
@@ -59,7 +66,29 @@ struct ProviderCheckpointTests {
         ) }
         #expect(try storage.providerCheckpoint() == first)
         #expect(try storage.checkpoint() == before)
+        #expect(try storage.notifications(for: device).items.isEmpty)
         #expect(try storage.recentHistory(in: edited.conversationID, limit: 10).first?.text == "Original")
+    }
+
+    @Test func anEmptyCheckpointAndCanonicallyEquivalentBatchIDRetainTheirLegacyMeaning() throws {
+        let storage = try makeStorage()
+        let event = ChatEvent.messageReceived(ReconciliationBackend.message)
+        let batch = ProviderEventBatch(
+            id: "caf\u{00E9}", events: [event], previousCheckpoint: nil, checkpoint: Data()
+        )
+        _ = try storage.appendProviderBatch(batch, canonicalEvents: [event])
+        #expect(try storage.providerCheckpoint() == Data())
+
+        let retry = ProviderEventBatch(
+            id: "cafe\u{0301}", events: [event], previousCheckpoint: nil, checkpoint: Data()
+        )
+        let page = try storage.appendProviderBatch(retry, canonicalEvents: [event])
+        #expect(page.events.isEmpty)
+
+        let wrong = ProviderEventBatch(id: "next", events: [], previousCheckpoint: nil, checkpoint: first)
+        #expect(throws: ServiceFailure.resynchronizationRequired) {
+            try storage.appendProviderBatch(wrong, canonicalEvents: [])
+        }
     }
 
     @Test func aWrongPriorCheckpointCannotCommit() throws {

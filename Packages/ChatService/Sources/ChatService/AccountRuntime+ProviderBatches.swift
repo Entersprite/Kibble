@@ -5,26 +5,28 @@ import Foundation
 
 extension AccountRuntime {
     func consumeProviderBatches(
-        from source: any ProviderCheckpointBackend, epoch: UUID
+        from source: any ProviderCheckpointBackend, epoch: RuntimeEpoch
     ) async {
         for await batch in source.providerEventBatches {
-            guard !Task.isCancelled, epoch == currentEpoch, !stopped,
-                  !quarantinedForSubscription else { return }
+            guard isCurrent(epoch) else { return }
             await ingestProviderBatch(batch, from: source, epoch: epoch)
         }
     }
 
     private func ingestProviderBatch(
-        _ batch: ProviderEventBatch, from source: any ProviderCheckpointBackend, epoch: UUID
+        _ batch: ProviderEventBatch, from source: any ProviderCheckpointBackend, epoch: RuntimeEpoch
     ) async {
         guard let storage = storage as? any ServiceProviderCheckpointStorage else {
             await quarantine(.storage); return
         }
         do {
-            try Self.validateProviderBatchBounds(batch)
+            try ProviderBatchBounds.validateIngress(batch)
             let baseline = batch.directoryReadBegan ? try storage.conversations() : nil
             let events = try mergedProviderEvents(batch)
-            if events.contains(where: rejectsProviderEvent) {
+            let trusted = events.allSatisfy {
+                RuntimeLifecycle.acceptsProviderEvent($0, accountMember: record.selfID)
+            }
+            guard trusted else {
                 await quarantine(.authentication); return
             }
             for event in events {
@@ -40,7 +42,7 @@ extension AccountRuntime {
                 try publish(page)
             }
             await source.acknowledgeProviderBatch(batch.id)
-            guard epoch == currentEpoch, !stopped, !quarantinedForSubscription else { return }
+            guard acceptsRuntimeEpoch(epoch) else { return }
             for item in page.events {
                 await scheduleEffects(for: item.event)
             }
@@ -58,13 +60,6 @@ extension AccountRuntime {
             reads.providerDirectoryBaseline = nil
             reads.directoryCompletedAt = now()
         }
-    }
-
-    private static func validateProviderBatchBounds(_ batch: ProviderEventBatch) throws {
-        guard batch.events.count <= 256, (batch.directory?.conversations.count ?? 0) <= 4096,
-              (batch.directory?.removedIDs.count ?? 0) <= 4096,
-              (batch.previousCheckpoint?.count ?? 0) <= 512 * 1024,
-              (batch.checkpoint?.count ?? 0) <= 512 * 1024 else { throw ServiceFailure.frameTooLarge }
     }
 
     private func mergedProviderEvents(_ batch: ProviderEventBatch) throws -> [ChatEvent] {
@@ -92,19 +87,10 @@ extension AccountRuntime {
         return false
     }
 
-    private func rejectsProviderEvent(_ event: ChatEvent) -> Bool {
-        switch event {
-        case .backendError(.notAuthenticated), .backendError(.sessionExpired): true
-        case let .resourceSyncChanged(status): status.error == .sessionExpired
-        case let .selfIdentified(member): member.id != record.selfID
-        default: false
-        }
-    }
-
     private func providerEventCommitted(_ event: ChatEvent) {
         callDirectoryChanged(by: event)
         invalidateMediaQueries(for: event)
-        if !SyncReducer.reduce(event).effects.isEmpty {
+        if ServiceReducer.hasEffects(for: event) {
             notificationsChanged()
         }
         if case let .connectionStateChanged(state) = event {

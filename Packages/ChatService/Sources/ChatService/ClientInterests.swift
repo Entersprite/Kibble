@@ -19,6 +19,7 @@ struct ClientTypingTarget: Hashable, Sendable {
 }
 
 struct ClientInterestLease: Sendable {
+    let identity: UUID
     let id: ClientAttachmentID
     var expires: ContinuousClock.Instant
     var presence: Set<Member.ID> = []
@@ -26,6 +27,12 @@ struct ClientInterestLease: Sendable {
     var active = false
     var typing: [ClientTypingTarget: ContinuousClock.Instant] = [:]
     var hints: [ClientHintScope: ClientHintStamp] = [:]
+
+    init(expires: ContinuousClock.Instant) {
+        identity = UUID()
+        id = ClientAttachmentID(identity.uuidString)
+        self.expires = expires
+    }
 }
 
 enum ClientHintScope: Hashable, Sendable {

@@ -1,3 +1,4 @@
+import ChatKit
 import Foundation
 import GChatBridgeCore
 import Testing
@@ -127,5 +128,103 @@ struct SessionCustodyTests {
         try await destination.install(verified, generation: "generation")
         #expect(secrets.read(account: "primary") == original)
         #expect(try await destination.currentSession() == legacy.currentSession())
+    }
+
+    @Test func nativeCookiePortScopesRotationsAndDrainsThemToTheVerifiedCapture() async throws {
+        let secrets = Secrets()
+        let bound = try await installNativeCapture(in: secrets)
+        let capture = try #require(try await bound.snapshot())
+        let shell = try #require(URL(string: "https://chat.google.com/u/0/mole/world"))
+        let otherAccount = try #require(URL(string: "https://chat.google.com/u/1/mole/world"))
+        let unrelated = try #require(URL(string: "https://unrelated.example/"))
+        let meet = try #require(URL(string: "https://meet.google.com/"))
+        _ = try await bound.mergeMeetCookies([
+            .init(name: "MOSID", value: "meet", domain: "meet.google.com", path: "/")
+        ], expected: capture)
+        let pageKeys = #""SNlM0e":"fixture-at","FdrFJe":"fixture-session","# +
+            #""Tzliq":"fixture-directory","cfb2h""#
+        let bootstrap = LocalBridgeBackendTests.shell(app: "DynamiteWebUi")
+            .replacingOccurrences(of: #""cfb2h""#, with: pageKeys)
+        let response = ScriptedTransport([.success(HTTPResponse(
+            status: 200,
+            headers: HTTPHeaders([("Set-Cookie", "SID=bootstrap; Path=/")]),
+            body: Data(bootstrap.utf8),
+            url: shell
+        ))])
+        let identity = ChatKit.Member.ID(rawValue: "verified-self")
+        let credentials = try await bound.prepareNativeProvider(
+            expectedIdentity: identity, transport: response
+        )
+        #expect(credentials.identity == identity)
+        #expect(credentials.generation == "generation")
+        #expect(credentials.accountIndex == 0 && credentials.punctualKey == "fixture-directory")
+        #expect(credentials.xsrfToken == String(repeating: "t", count: 42))
+        try verifyBatchBootstrap(credentials)
+        #expect(try credentials.header(for: shell) == "SID=bootstrap")
+        #expect(try credentials.header(for: unrelated) == nil)
+        #expect(try await bound.currentSession()?.credential["SID"] == "bootstrap")
+        await #expect(throws: SessionCustodyError.occupied) {
+            _ = try await bound.prepareNativeProvider(
+                expectedIdentity: identity, transport: ScriptedTransport([])
+            )
+        }
+        try credentials.absorb([Data("COMPASS=account; Path=/u/0".utf8)], from: shell)
+        try credentials.absorb([Data("SID=runtime; Path=/".utf8)], from: shell)
+        #expect(try credentials.header(for: shell)?.contains("COMPASS=account") == true)
+        #expect(try credentials.header(for: otherAccount) == "SID=runtime")
+        await credentials.close()
+        #expect(throws: SessionCustodyError.sessionChanged) { try credentials.header(for: shell) }
+        let stored = try #require(try await bound.snapshot())
+        #expect(stored.generation == capture.generation)
+        #expect(stored.verifiedIdentity == capture.verifiedIdentity)
+        #expect(stored.session.capturedAt == capture.session.capturedAt)
+        #expect(stored.session.credential["SID"] == "runtime")
+        #expect(stored.session.credential["COMPASS"] == "account")
+        #expect(stored.session.credential.header(for: meet) == "MOSID=meet")
+    }
+
+    @Test func nativeCookiePortRefusesAnUnverifiedIdentityAndRemainsFencedAfterRetirement() async throws {
+        let secrets = Secrets()
+        let bound = try await installNativeCapture(in: secrets)
+        await #expect(throws: ChatError.notAuthenticated) {
+            _ = try await bound.prepareNativeProvider(
+                expectedIdentity: .init(rawValue: "another-self"), transport: ScriptedTransport([])
+            )
+        }
+        let response = ScriptedTransport([
+            ScriptedTransport.ok(LocalBridgeBackendTests.shell(app: "DynamiteWebUi"))
+        ])
+        let credentials = try await bound.prepareNativeProvider(
+            expectedIdentity: .init(rawValue: "verified-self"),
+            transport: response
+        )
+        #expect(credentials.batch == nil)
+        let shell = try #require(URL(string: "https://chat.google.com/u/0/mole/world"))
+        try credentials.absorb([Data("SID=pending; Path=/".utf8)], from: shell)
+        try await bound.retire()
+        #expect(throws: SessionCustodyError.sessionChanged) {
+            try credentials.absorb([Data("SID=late; Path=/".utf8)], from: shell)
+        }
+        await credentials.close()
+        #expect(secrets.read(account: "destination") == nil)
+    }
+
+    private func verifyBatchBootstrap(_ credentials: NativeGoogleCredentials) throws {
+        let batch = try #require(credentials.batch)
+        let context = try JSONDecoder().decode([String: String].self, from: JSONEncoder().encode(batch))
+        #expect(context == [
+            "token": "fixture-at", "sessionID": "fixture-session", "buildLabel": "boq_x", "language": "en"
+        ])
+    }
+
+    private func installNativeCapture(in secrets: Secrets) async throws -> KeychainCredentialStore {
+        let staging = KeychainCredentialStore(storage: secrets, account: "staging")
+        try await staging.store(session())
+        let verified = try await staging.verify(transport: transport())
+        let bound = KeychainCredentialStore(
+            storage: secrets, account: "destination", expectedGeneration: "generation"
+        )
+        try await bound.install(verified, generation: "generation")
+        return bound
     }
 }

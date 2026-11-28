@@ -21,6 +21,10 @@ echo "Toolchain:"
 check "Xcode selected (not Command Line Tools)" "xcodebuild -version"
 check "xcodegen" "command -v xcodegen"
 check "xcbeautify" "command -v xcbeautify"
+check "Rust and Cargo" "command -v cargo && rustc --version"
+for rust_target in aarch64-apple-darwin x86_64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
+    check "Rust target $rust_target" "test -d \"\$(rustc --print target-libdir --target $rust_target)\""
+done
 check "swiftlint" "command -v swiftlint"
 # NOT `xcrun --find swift-format`. That is Apple's tool, which this repo does
 # not use and which silently reformats everything if run by mistake — see the

@@ -1,4 +1,5 @@
 import Foundation
+internal import KibbleCoreFFI
 
 /// Why a channel stopped, or asked to reconnect.
 ///
@@ -31,7 +32,7 @@ import Foundation
 /// the probable cause by mechanism, not a confirmed one. A 401 or 403
 /// plausibly means the credential itself is dead, and retrying those is the
 /// hammering this classification exists to prevent — see `isRecoverable` and
-/// `ChannelState.failed(_:)`.
+/// the channel reducer.
 public enum ChannelFailure: Error, Hashable, Sendable, CustomStringConvertible {
     case unexpectedStatus(Int)
     case serverClosed
@@ -59,7 +60,7 @@ public enum ChannelFailure: Error, Hashable, Sendable, CustomStringConvertible {
         }
     }
 
-    /// Whether `ChannelState.failed(_:)` should ask to reconnect rather than
+    /// Whether the channel reducer should ask to reconnect rather than
     /// stopping outright.
     ///
     /// No longer bounded by `RetryPolicy.default.maxAttempts` inside the
@@ -79,13 +80,19 @@ public enum ChannelFailure: Error, Hashable, Sendable, CustomStringConvertible {
     /// a retry can fix, and retrying it is exactly the hammering this
     /// classification exists to prevent.
     var isRecoverable: Bool {
-        switch self {
-        case .serverClosed, .transport, .unexpectedStatus(400), .unexpectedStatus(429):
-            true
-        case let .unexpectedStatus(status) where (500 ... 599).contains(status):
-            true
-        default:
-            false
+        kibble_channel_can_recover(native) != 0
+    }
+
+    var native: KibbleChannelFailureFacts {
+        let (kind, status): (Int, Int) = switch self {
+        case let .unexpectedStatus(value): (KIBBLE_CHANNEL_HTTP_STATUS, value)
+        case .serverClosed: (KIBBLE_CHANNEL_SERVER_CLOSE, 0)
+        case .serverStopped: (KIBBLE_CHANNEL_SERVER_STOP, 0)
+        case .noSessionIdentifier: (KIBBLE_CHANNEL_MISSING_SID, 0)
+        case .malformedChunk: (KIBBLE_CHANNEL_MALFORMED, 0)
+        case .transport(.notConnectedToInternet): (KIBBLE_CHANNEL_OFFLINE, 0)
+        case .transport: (KIBBLE_CHANNEL_TRANSPORT, 0)
         }
+        return KibbleChannelFailureFacts(status: Int64(status), kind: UInt8(kind))
     }
 }

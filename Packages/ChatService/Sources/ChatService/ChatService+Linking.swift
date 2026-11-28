@@ -3,13 +3,6 @@ import ChatKit
 import Foundation
 
 extension ChatService {
-    static let linkOperations: Set<String> = [
-        BeginAccountLink.operation,
-        GetAccountLink.operation,
-        CompleteAccountLink.operation,
-        CancelAccountLink.operation
-    ]
-
     private func pruneLinkHistory() throws {
         guard let history = registry as? any AccountLinkHistoryStore else { return }
         for id in try history.pruneLinkHistory() {
@@ -20,13 +13,11 @@ extension ChatService {
     func restoreLinks() {
         guard linkCustody != nil else { return }
         for link in links.values {
-            let resumes = ["verified", "installing", "committed", "canceling", "duplicate"]
-                .contains(link.phase)
-            let expires = link.phase == "pendingCapture" && link.expiresAt <= Date()
-            guard resumes || expires else { continue }
+            let action = AccountLinkFlow.restore(link, now: Date())
+            guard action != .ignore else { continue }
             linkTasks[link.id] = Task {
                 defer { linkTasks[link.id] = nil }
-                return try await advanceLink(link.id, cancel: expires || link.phase == "canceling")
+                return try await advanceLink(link.id, cancel: action == .cancel)
             }
         }
     }
@@ -73,8 +64,7 @@ extension ChatService {
            let record = records[target] {
             try checkLinkAuthentication(record)
         }
-        guard link.phase == "pendingCapture",
-              link.expiresAt > Date() else { throw ServiceFailure.invalidRequest }
+        guard AccountLinkFlow.canCapture(link, now: Date()) else { throw ServiceFailure.invalidRequest }
         return link
     }
 
@@ -89,7 +79,7 @@ extension ChatService {
     }
 
     private func expirePendingLinks() async {
-        let expired = links.values.filter { $0.phase == "pendingCapture" && $0.expiresAt <= Date() }
+        let expired = links.values.filter { AccountLinkFlow.expiredCapture($0, now: Date()) }
         for link in expired where linkTasks[link.id] == nil {
             _ = try? await runLink(link.id, cancel: true)
         }
@@ -112,8 +102,7 @@ extension ChatService {
             payload.operationID, principal: context.principalID
         )
         let active = links.values.filter {
-            $0.principalID == context.principalID && !["completed", "canceled", "alreadyConnected"]
-                .contains($0.phase)
+            $0.principalID == context.principalID && !AccountLinkFlow.isTerminal($0)
         }
         guard active.count < 8 else { throw ServiceFailure.overloaded }
         var target: AccountRecord?
@@ -155,23 +144,22 @@ extension ChatService {
     }
 
     func advanceLink(_ id: AccountLinkID, cancel: Bool) async throws -> AccountLinkSummary {
-        guard var link = links[id], let custody = linkCustody else { throw ServiceFailure.invalidRequest }
-        switch link.phase {
-        case "completed", "canceled", "alreadyConnected": return link.summary
-        case "committed": return try await finalizeLink(link, custody: custody)
-        case "duplicate": return try await finalizeDuplicate(link, custody: custody)
-        case "pendingCapture", "verified", "installing", "canceling": break
-        default: throw ServiceFailure.unsupportedOperation
+        guard let link = links[id], let custody = linkCustody else { throw ServiceFailure.invalidRequest }
+        let ready: AccountLinkRecord
+        switch AccountLinkFlow.advance(link, cancel: cancel, now: Date()) {
+        case .returnSummary: return link.summary
+        case .finalizeCommit: return try await runLinkCleanup(.commit, link: link, custody: custody)
+        case .finalizeDuplicate: return try await runLinkCleanup(.duplicate, link: link, custody: custody)
+        case .cancel: return try await runLinkCleanup(.cancel, link: link, custody: custody)
+        case .verify: ready = try await verifyLink(link, custody: custody)
+        case .install: ready = link
+        case .unsupported: throw ServiceFailure.unsupportedOperation
         }
-        if cancel || link.phase == "canceling" || link.expiresAt <= Date() {
-            return try await cancelLink(link, custody: custody)
+        try await validateLinkRetirement(ready, custody: custody)
+        if let existing = duplicateAccount(ready) {
+            return try await resolveDuplicate(ready, existing: existing, custody: custody)
         }
-        link = try await verifyLink(link, custody: custody)
-        try await validateLinkRetirement(link, custody: custody)
-        if let existing = duplicateAccount(link) {
-            return try await resolveDuplicate(link, existing: existing, custody: custody)
-        }
-        return try await installLink(link, custody: custody)
+        return try await installLink(ready, custody: custody)
     }
 
     private func verifyLink(
@@ -179,25 +167,23 @@ extension ChatService {
         custody: any AccountLinkCustody
     ) async throws -> AccountLinkRecord {
         var link = original
-        if link.phase == "pendingCapture" {
-            let identity = try await custody.verify(link)
-            try checkLinkActive()
-            guard identity.selfID.rawValue.utf8.count <= 512, identity.label.utf8.count <= 512 else {
-                throw ServiceFailure.frameTooLarge
-            }
-            if let target = link.targetAccountID {
-                if let record = records[target] {
-                    try checkLinkAuthentication(record)
-                }
-                // An account signs back in only as itself.
-                guard records[target]?.selfID == identity.selfID
-                else { throw ServiceFailure.wrongIdentity }
-            }
-            link.selfID = identity.selfID
-            link.label = identity.label
-            link.phase = "verified"
-            try saveLink(link)
+        let identity = try await custody.verify(link)
+        try checkLinkActive()
+        guard identity.selfID.rawValue.utf8.count <= 512, identity.label.utf8.count <= 512 else {
+            throw ServiceFailure.frameTooLarge
         }
+        if let target = link.targetAccountID {
+            if let record = records[target] {
+                try checkLinkAuthentication(record)
+            }
+            // An account signs back in only as itself.
+            guard records[target]?.selfID == identity.selfID
+            else { throw ServiceFailure.wrongIdentity }
+        }
+        link.selfID = identity.selfID
+        link.label = identity.label
+        link.phase = "verified"
+        try saveLink(link)
         return link
     }
 
@@ -215,31 +201,44 @@ extension ChatService {
             runtimes[link.accountID] = nil
         }
         do {
-            try checkLinkActive()
-            var installing = link
-            installing.phase = "installing"
-            try saveLink(installing)
-            try await custody.install(installing)
-            try checkLinkActive()
-            try await validateLinkRetirement(installing, custody: custody)
-            if let existing = duplicateAccount(installing) {
-                return try await resolveDuplicate(installing, existing: existing, custody: custody)
-            }
-            guard let registry = registry as? any AccountLinkRegistry
-            else { throw ServiceFailure.unsupportedOperation }
-            try registry.commitLink(installing, account: account)
-            records[account.id] = account
-            installing.phase = "committed"
-            links[link.id] = installing
-            accountStateChanged()
-            try await startLinkedAccount(account)
-            return try await finalizeLink(installing, custody: custody)
+            return try await applyLinkInstallation(link, account: account, custody: custody)
         } catch {
             if let current = records[link.accountID] {
                 try? await startLinkedAccount(current)
             }
             throw error
         }
+    }
+
+    private func applyLinkInstallation(
+        _ original: AccountLinkRecord, account: AccountRecord, custody: any AccountLinkCustody
+    ) async throws -> AccountLinkSummary {
+        var link = original
+        for step in try AccountLinkFlow.installation() {
+            switch step {
+            case .checkActive: try checkLinkActive()
+            case .saveInstalling: try setLinkPhase("installing", link: &link)
+            case .installCredentials: try await custody.install(link)
+            case .validateRetirement: try await validateLinkRetirement(link, custody: custody)
+            case .resolveDuplicate:
+                if let existing = duplicateAccount(link) {
+                    return try await resolveDuplicate(link, existing: existing, custody: custody)
+                }
+            case .commitBinding: try commitBinding(account, link: &link)
+            case .startRuntime: try await startLinkedAccount(account)
+            }
+        }
+        return try await runLinkCleanup(.commit, link: link, custody: custody)
+    }
+
+    private func commitBinding(_ account: AccountRecord, link: inout AccountLinkRecord) throws {
+        guard let registry = registry as? any AccountLinkRegistry
+        else { throw ServiceFailure.unsupportedOperation }
+        try registry.commitLink(link, account: account)
+        records[account.id] = account
+        link.phase = "committed"
+        links[link.id] = link
+        accountStateChanged()
     }
 
     private func duplicateAccount(_ link: AccountLinkRecord) -> ConnectedAccountID? {
@@ -254,19 +253,7 @@ extension ChatService {
         duplicate.resolvedAccountID = existing
         duplicate.phase = "duplicate"
         try saveLink(duplicate)
-        return try await finalizeDuplicate(duplicate, custody: custody)
-    }
-
-    private func finalizeDuplicate(
-        _ link: AccountLinkRecord,
-        custody: any AccountLinkCustody
-    ) async throws -> AccountLinkSummary {
-        try await custody.discardStaging(link)
-        try await custody.eraseGeneration(account: link.accountID, generation: link.generation)
-        var resolved = link
-        resolved.phase = "alreadyConnected"
-        try saveLink(resolved)
-        return resolved.summary
+        return try await runLinkCleanup(.duplicate, link: duplicate, custody: custody)
     }
 
     private func linkedAccount(_ link: AccountLinkRecord) throws -> AccountRecord {
@@ -303,32 +290,30 @@ extension ChatService {
         await runtime.start()
     }
 
-    private func finalizeLink(
-        _ link: AccountLinkRecord,
-        custody: any AccountLinkCustody
+    private func runLinkCleanup(
+        _ action: AccountLinkFlow.Cleanup, link: AccountLinkRecord, custody: any AccountLinkCustody
     ) async throws -> AccountLinkSummary {
-        try await custody.discardStaging(link)
-        if let previous = link.previousGeneration {
-            try await custody.eraseGeneration(account: link.accountID, generation: previous)
+        var current = link
+        for step in try AccountLinkFlow.cleanup(action, hasPrevious: link.previousGeneration != nil) {
+            switch step {
+            case .saveCanceling: try setLinkPhase("canceling", link: &current)
+            case .discardStaging: try await custody.discardStaging(current)
+            case .eraseCandidate:
+                try await custody.eraseGeneration(account: link.accountID, generation: link.generation)
+            case .erasePrevious:
+                guard let previous = link.previousGeneration else { throw ServiceFailure.internalFailure }
+                try await custody.eraseGeneration(account: link.accountID, generation: previous)
+            case .saveCanceled: try setLinkPhase("canceled", link: &current)
+            case .saveCompleted: try setLinkPhase("completed", link: &current)
+            case .saveAlreadyConnected: try setLinkPhase("alreadyConnected", link: &current)
+            }
         }
-        var completed = link
-        completed.phase = "completed"
-        try saveLink(completed)
-        return completed.summary
+        return current.summary
     }
 
-    private func cancelLink(
-        _ link: AccountLinkRecord,
-        custody: any AccountLinkCustody
-    ) async throws -> AccountLinkSummary {
-        var canceling = link
-        canceling.phase = "canceling"
-        try saveLink(canceling)
-        try await custody.discardStaging(canceling)
-        try await custody.eraseGeneration(account: link.accountID, generation: link.generation)
-        canceling.phase = "canceled"
-        try saveLink(canceling)
-        return canceling.summary
+    private func setLinkPhase(_ phase: String, link: inout AccountLinkRecord) throws {
+        link.phase = phase
+        try saveLink(link)
     }
 
     private func validateLinkRetirement(
@@ -340,7 +325,7 @@ extension ChatService {
         do {
             try registry.validateLinkAdmission(link)
         } catch let failure as ServiceFailure where failure == .staleAccount {
-            _ = try await cancelLink(link, custody: custody)
+            _ = try await runLinkCleanup(.cancel, link: link, custody: custody)
             throw failure
         }
     }
@@ -355,8 +340,7 @@ extension ChatService {
             if let work = linkTasks[link.id] {
                 work.cancel(); _ = await work.result
             }
-            guard let current = links[link.id],
-                  !["completed", "alreadyConnected", "canceled"].contains(current.phase) else { continue }
+            guard let current = links[link.id], !AccountLinkFlow.isTerminal(current) else { continue }
             _ = try await runLink(current.id, cancel: true)
         }
     }

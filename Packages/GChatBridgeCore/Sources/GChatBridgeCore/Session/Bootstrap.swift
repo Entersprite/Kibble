@@ -148,6 +148,32 @@ public struct Bootstrap: Sendable {
         cookies: SessionCookies,
         endpoints: ChatEndpoints = ChatEndpoints()
     ) async throws -> WizGlobalData {
+        try await fetch(cookies: cookies, endpoints: endpoints).wiz
+    }
+
+    /// Prepare the runtime credentials from the same response as its XSRF
+    /// token. Cookie rotations emitted by the shell belong to that session.
+    public func prepare(
+        cookies: SessionCookies, endpoints: ChatEndpoints = ChatEndpoints()
+    ) async throws -> (wiz: WizGlobalData, rotations: SessionCookies?) {
+        let (wiz, response) = try await fetch(cookies: cookies, endpoints: endpoints)
+        let url = response.url ?? endpoints.moleWorld
+        guard url.scheme == endpoints.host.scheme, url.host() == endpoints.host.host(),
+              url.port == endpoints.host.port else {
+            throw BootstrapFailure.signInRedirect(url)
+        }
+        if url.path.contains("/error/browser-not-supported") {
+            throw BootstrapFailure.unsupportedClient(url)
+        }
+        var jar = CookieJar(cookies)
+        jar.absorb(setCookie: response.headers.setCookies, from: url)
+        guard let current = jar.snapshot else { throw BootstrapFailure.signInRedirect(url) }
+        return (wiz, current == cookies ? nil : current)
+    }
+
+    private func fetch(
+        cookies: SessionCookies, endpoints: ChatEndpoints
+    ) async throws -> (wiz: WizGlobalData, response: HTTPResponse) {
         var fields = [
             ("referer", ChatEndpoints.mailReferer),
             // Without this, Chat authenticates the session and then serves
@@ -194,6 +220,6 @@ public struct Bootstrap: Sendable {
             }
             throw BootstrapFailure.noGlobalData(ShellDiagnosis(response: response))
         }
-        return wiz
+        return (wiz, response)
     }
 }

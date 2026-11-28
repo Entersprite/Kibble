@@ -52,14 +52,6 @@ extension ChatService {
         else { throw ServiceFailure.operationUnknown }
         return try ServiceCodec.value(result)
     }
-
-    func accountOperationStatus(_ request: ServiceRequest, record: AccountRecord) async throws -> JSONValue {
-        guard !changing.contains(record.id) else { throw ServiceFailure.overloaded }
-        if let runtime = runtimes[record.id] {
-            return try await runtime.handle(request)
-        }
-        return try readDisabledAccount(request, account: record.id)
-    }
 }
 
 extension ChatService {

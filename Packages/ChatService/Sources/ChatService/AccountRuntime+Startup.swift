@@ -4,25 +4,22 @@ import Foundation
 
 extension AccountRuntime {
     func start() {
-        guard startup == nil, !stopped else { return }
-        let epoch = currentEpoch
+        guard let epoch = beginStartup() else { return }
         startup = Task { [weak self, providerStarts, instanceID] in
             var attempt = 1
-            var delay = Duration.seconds(1)
             while !Task.isCancelled {
                 do { try await providerStarts.acquire(instanceID) } catch { return }
-                let minimum = await self?.connectAtStartup(epoch: epoch, attempt: attempt)
+                let delay = await self?.connectAtStartup(epoch: epoch, attempt: attempt)
                 await providerStarts.release(instanceID)
-                guard let minimum else { return }
+                guard let delay else { return }
                 // A sleeping account leaves admission available to other accounts.
-                do { try await Task.sleep(for: max(delay, minimum)) } catch { return }
+                do { try await Task.sleep(for: delay) } catch { return }
                 attempt += 1
-                delay = min(delay * 2, .seconds(32))
             }
         }
     }
 
-    private func connectAtStartup(epoch: UUID, attempt: Int) async -> Duration? {
+    private func connectAtStartup(epoch: RuntimeEpoch, attempt: Int) async -> Duration? {
         guard isCurrent(epoch) else { return nil }
         do {
             if backend == nil {
@@ -43,31 +40,28 @@ extension AccountRuntime {
             if !isCurrent(epoch) {
                 await backend.disconnect()
             } else if checkpointedBackend == nil {
-                await requestWorldRefresh()
+                requestWorldRefresh()
             }
             return nil
         } catch {
-            guard isCurrent(epoch) else { return nil }
-            if backend != nil, let minimum = Self.startupRetryMinimum(for: error) {
-                await reportStartupRetry(attempt: attempt)
-                return isCurrent(epoch) ? minimum : nil
-            }
-            await failed(error, epoch: epoch)
-            return nil
+            return await handleStartupFailure(error, epoch: epoch, attempt: attempt)
         }
     }
 
-    private static func startupRetryMinimum(for error: any Error) -> Duration? {
-        switch error as? ChatError {
-        case .transport, .server(status: 429, message: _):
-            .zero
-        case let .rateLimited(retryAfter):
-            retryAfter ?? .zero
-        case let .server(status, _) where (500 ... 599).contains(status):
-            .zero
-        default:
-            nil
+    private func handleStartupFailure(
+        _ error: any Error, epoch: RuntimeEpoch, attempt: Int
+    ) async -> Duration? {
+        guard isCurrent(epoch) else { return nil }
+        switch RuntimeLifecycle.startupFailure(error, installed: backend != nil, attempt: attempt) {
+        case let .retry(delay):
+            await reportStartupRetry(attempt: attempt)
+            return isCurrent(epoch) ? delay : nil
+        case .quarantine:
+            await quarantine(.authentication)
+        case .report:
+            await reportStartupFailure(error)
         }
+        return nil
     }
 
     private func reportStartupRetry(attempt: Int) async {
@@ -82,12 +76,7 @@ extension AccountRuntime {
         }
     }
 
-    private func failed(_ error: any Error, epoch: UUID) async {
-        guard isCurrent(epoch) else { return }
-        if error as? ChatError == .notAuthenticated || error as? ChatError == .sessionExpired {
-            await quarantine(.authentication)
-            return
-        }
+    private func reportStartupFailure(_ error: any Error) async {
         let failure = serviceFailure(error)
         let safe = failure.details.flatMap { try? ServiceCodec.decode(ChatError.self, from: $0) }
             ?? .unknown("The account could not connect.")

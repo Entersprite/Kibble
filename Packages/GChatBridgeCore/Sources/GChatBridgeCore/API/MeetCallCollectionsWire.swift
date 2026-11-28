@@ -148,11 +148,9 @@ public enum MeetCallCollectionsWire {
     }
 
     static func version(_ full: Data) throws -> UInt64 {
-        let metadata = try MeetProto.payload(1, full)
-        // The native protobuf int64 getter defaults an omitted scalar to zero.
-        // Keep malformed/duplicate/wrong-wire fields distinct from omission.
-        let version = try MeetActivityCollections.has(1, metadata) ? MeetProto.value(1, metadata) : 0
-        guard version <= UInt64(Int64.max) else { throw MeetCallWire.WireError.malformedResponse }
+        guard let version = MeetActivityCollections.fullVersion(full) else {
+            throw MeetCallWire.WireError.malformedResponse
+        }
         return version
     }
 

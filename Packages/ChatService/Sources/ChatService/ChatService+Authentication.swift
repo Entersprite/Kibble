@@ -3,43 +3,30 @@ import ChatKit
 import Foundation
 
 extension ChatService {
-    func checkAuthentication(_ record: AccountRecord) throws {
-        switch record.authenticationState {
-        case nil: return
-        case "erasing": throw ServiceFailure.accountCleanupPending
-        case "required": throw ServiceFailure.authenticationRequired
-        default: throw ServiceFailure.unsupportedOperation
-        }
-    }
-
     func runtimeFailed(_ id: ConnectedAccountID, generation: String, instanceID: UUID, fault: RuntimeFault) {
-        guard !shuttingDown, var record = records[id], !record.isRemoving,
-              record.credentialGeneration == generation, runtimes[id]?.instanceID == instanceID,
-              maintenance[id] == nil else { return }
-        if changing.contains(id) {
+        guard var record = records[id] else { return }
+        switch recoveryIncident(record, generation: generation, instanceID: instanceID, fault: fault) {
+        case .ignore: return
+        case .deferUntilChangeFinishes:
             deferredFaults[id] = RuntimeIncident(generation: generation, instanceID: instanceID, fault: fault)
-            return
-        }
-        switch fault {
-        case .authentication:
+        case .eraseAuthentication:
             record.authenticationState = "erasing"
             records[id] = record
             accountStateChanged()
             try? registry.save(record)
             scheduleAuthenticationRecovery(record)
-        case .storage:
+        case .stopRuntime:
             maintenance[id] = Task {
                 defer { maintenance[id] = nil }
                 changing.insert(id)
                 defer { finishChange(id) }
-                await runtimes[id]?.stop()
-                runtimes[id] = nil
+                await drainRuntime(id)
             }
         }
     }
 
     func restoreAuthenticationRecovery() {
-        for record in records.values where record.authenticationState == "erasing" && !record.isRemoving {
+        for record in records.values where AccountRecovery.restore(record) == .eraseAuthentication {
             scheduleAuthenticationRecovery(record)
         }
     }
@@ -53,63 +40,43 @@ extension ChatService {
     }
 
     private func completeAuthenticationRecovery(_ id: ConnectedAccountID, generation: String) async throws {
-        guard !changing.contains(id), var record = records[id], !record.isRemoving,
-              record.authenticationState == "erasing", record.credentialGeneration == generation else {
+        guard let record = records[id],
+              AccountRecovery.canErase(record, generation: generation, changing: changing.contains(id)) else {
             throw ServiceFailure.overloaded
         }
         changing.insert(id)
         defer { finishChange(id) }
-        if let runtime = runtimes[id] {
-            await runtime.stop()
-            runtimes[id] = nil
-        }
-        // A failed durable intent write may stop the provider, but cannot erase
-        // recovery data or publish permission to sign in.
-        try registry.save(record)
-        try await providers.forgetCredentials(for: record)
-        try transferFiles?.erase(id)
-        try storage.erase(id)
-        record.authenticationState = "required"
-        try registry.save(record)
-        records[id] = record
-        accountStateChanged()
+        try await runCleanup(.authentication, record: record)
     }
 
     /// Signing out takes the path an expired session takes: credentials and
     /// service files are erased, the record, its settings, position and profile
     /// stay, and only the same identity can sign back in (`verifyLink`).
     func signOut(_ record: AccountRecord) async throws -> AccountSummary {
-        guard !record.isRemoving else { throw ServiceFailure.accountCleanupPending }
-        switch record.authenticationState {
-        case nil:
-            guard !changing.contains(record.id), maintenance[record.id] == nil
-            else { throw ServiceFailure.overloaded }
-            var signingOut = record
-            signingOut.authenticationState = "erasing"
-            try registry.save(signingOut)
-            records[record.id] = signingOut
-            accountStateChanged()
-            scheduleAuthenticationRecovery(signingOut)
-        case "erasing":
-            scheduleAuthenticationRecovery(record)
-        case "required": break
-        default: throw ServiceFailure.unsupportedOperation
-        }
-        await maintenance[record.id]?.value
-        guard let current = records[record.id] else { throw ServiceFailure.accountNotFound }
-        guard current.authenticationState != "erasing" else { throw ServiceFailure.accountCleanupPending }
-        return accountSummary(current)
+        try await requestAuthenticationRecovery(record, signOut: true)
     }
 
     func retryAuthenticationRecovery(_ record: AccountRecord) async throws -> AccountSummary {
-        switch record.authenticationState {
-        case nil:
-            try await restartRuntime(record)
-        case "erasing":
-            scheduleAuthenticationRecovery(record)
+        try await requestAuthenticationRecovery(record, signOut: false)
+    }
+
+    private func requestAuthenticationRecovery(
+        _ record: AccountRecord, signOut: Bool
+    ) async throws -> AccountSummary {
+        let busy = changing.contains(record.id) || maintenance[record.id] != nil
+        let action = try AccountRecovery.authentication(record, signOut: signOut, busy: busy)
+        switch action {
+        case .beginErasure:
+            var signingOut = record
+            signingOut.authenticationState = "erasing"
+            try commitAccountState(signingOut)
+            scheduleAuthenticationRecovery(signingOut)
+        case .resumeErasure: scheduleAuthenticationRecovery(record)
+        case .restartRuntime: try await restartRuntime(record)
+        case .alreadyRequired: break
+        }
+        if signOut || action == .resumeErasure {
             await maintenance[record.id]?.value
-        case "required": break
-        default: throw ServiceFailure.unsupportedOperation
         }
         guard let current = records[record.id] else { throw ServiceFailure.accountNotFound }
         guard current.authenticationState != "erasing" else { throw ServiceFailure.accountCleanupPending }
@@ -121,8 +88,7 @@ extension ChatService {
         guard record.isEnabled else { return }
         changing.insert(record.id)
         defer { finishChange(record.id) }
-        await runtimes[record.id]?.stop()
-        runtimes[record.id] = nil
+        await drainRuntime(record.id)
         guard !shuttingDown else { return }
         let runtime = try makeRuntime(record)
         runtimes[record.id] = runtime

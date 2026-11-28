@@ -22,7 +22,7 @@ extension AccountRuntime {
     }
 
     func mediaQuery<Value: Sendable>(
-        epoch: UUID, urgency: WorkUrgency? = nil,
+        epoch: RuntimeEpoch, urgency: WorkUrgency? = nil,
         fetch: @Sendable () async throws -> Value,
         remember: @Sendable (any ServiceMediaCatalog, Value, Date) throws -> Void
     ) async throws -> Value {
@@ -47,7 +47,7 @@ extension AccountRuntime {
     }
 
     func managementQuery<Value: Sendable>(
-        in conversation: Conversation.ID, epoch: UUID,
+        in conversation: Conversation.ID, epoch: RuntimeEpoch,
         fetch: @Sendable () async throws -> Value,
         members: @Sendable (Value) -> [Member.ID],
         remember: @Sendable (any ServiceMediaCatalog, Value, Date) throws -> Void

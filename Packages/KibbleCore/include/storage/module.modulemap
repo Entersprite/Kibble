@@ -1,0 +1,5 @@
+module KibbleStorageFFI {
+    header "KibbleStorageFFI.h"
+    link "sqlite3"
+    export *
+}

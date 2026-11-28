@@ -1,4 +1,5 @@
 import Foundation
+internal import KibbleCoreFFI
 
 /// Legacy audio-stream RPC carried by Meet's dcrpc data channel. Encoding a
 /// packet does not open a channel, register a stream, or announce microphone state.
@@ -6,9 +7,9 @@ public enum MeetAudioStreamWire {
     /// Identity of this call's registered upstream audio stream. Never substitute
     /// a remote stream or reuse identifiers from another media session.
     public struct Stream: Sendable {
-        private let sessionID: String
-        private let conferenceID: String
-        private let streamID: String
+        fileprivate let sessionID: String
+        fileprivate let conferenceID: String
+        fileprivate let streamID: String
 
         public init(mediaSession: String, conferenceID: String, streamID: String) throws {
             guard MeetDeviceWire.validMediaSession(mediaSession),
@@ -21,19 +22,14 @@ public enum MeetAudioStreamWire {
             self.streamID = streamID
         }
 
-        fileprivate var identity: Data {
-            // Source Meet-14 i$g/I5g: direction UP=2, AUDIO=1; session3,
-            // stream4, conference5. EVg removes the mediasessions/ prefix.
-            MeetProto.number(1, 2) + MeetProto.number(2, 1)
-                + MeetProto.string(3, sessionID) + MeetProto.string(4, streamID)
-                + MeetProto.string(5, conferenceID)
-        }
-
-        fileprivate func matches(_ data: Data) throws -> Bool {
-            try MeetProto.value(1, data) == 2 && MeetProto.value(2, data) == 1
-                && (MeetAudioStreamWire.contextText(3, data) ?? sessionID) == sessionID
-                && MeetProto.text(4, data) == streamID
-                && (MeetAudioStreamWire.contextText(5, data) ?? conferenceID) == conferenceID
+        fileprivate func withIdentity<T>(_ use: (KibbleMeetAudioIdentity) -> T) -> T {
+            MeetDataBridge.read(Data(("mediasessions/" + sessionID).utf8)) { session in
+                MeetDataBridge.read(Data(conferenceID.utf8)) { conference in
+                    MeetDataBridge.read(Data(streamID.utf8)) { stream in
+                        use(KibbleMeetAudioIdentity(session: session, conference: conference, stream: stream))
+                    }
+                }
+            }
         }
     }
 
@@ -43,16 +39,7 @@ public enum MeetAudioStreamWire {
     public static func mute(
         stream: Stream, muted: Bool, requestID: UInt64, requestHeader: Data
     ) throws -> Data {
-        guard validRequestID(requestID), !requestHeader.isEmpty, requestHeader.count <= 10000 else {
-            throw MeetCallWire.WireError.invalidIdentifier
-        }
-        try MeetProto.validate(requestHeader)
-        // N$g writes nI.10 -> Gyf.1, including explicit false on unmute.
-        // z5g/Q7g carries streams4 and metadata3; V7g/X7g selects modify2.
-        let value = stream.identity + MeetProto.bytes(10, MeetProto.number(1, muted ? 1 : 0))
-        let modify = MeetProto.bytes(1, requestHeader) + MeetProto.bytes(3, Data())
-            + MeetProto.bytes(4, value)
-        return MeetProto.number(1, requestID) + MeetProto.bytes(2, modify)
+        try write(stream, ssrc: nil, muted: muted, requestID: requestID, header: requestHeader)
     }
 
     /// Both success layers matter: google.rpc.Status code0 at outer4, and
@@ -64,7 +51,7 @@ public enum MeetAudioStreamWire {
     public static func confirmMute(
         from data: Data, stream: Stream, muted: Bool, requestID: UInt64
     ) throws -> Bool {
-        try confirm(from: data, stream: stream, muted: muted, requestID: requestID, variant: 2) != nil
+        try confirm(from: data, stream: stream, ssrc: nil, muted: muted, requestID: requestID)
     }
 
     /// Register the current sender before modifying it. i$g carries native
@@ -72,30 +59,14 @@ public enum MeetAudioStreamWire {
     public static func register(
         stream: Stream, ssrc: UInt32, muted: Bool, requestID: UInt64, requestHeader: Data
     ) throws -> Data {
-        guard ssrc > 0 else { throw MeetCallWire.WireError.invalidIdentifier }
-        _ = try mute(stream: stream, muted: muted, requestID: requestID, requestHeader: requestHeader)
-        let source = MeetProto.bytes(1, MeetProto.unsigned(UInt64(ssrc)))
-        let value = stream.identity + MeetProto.bytes(8, source)
-            + MeetProto.bytes(10, MeetProto.number(1, muted ? 1 : 0))
-        let add = MeetProto.bytes(1, requestHeader) + MeetProto.bytes(3, Data()) + MeetProto.bytes(4, value)
-        return MeetProto.number(1, requestID) + MeetProto.bytes(4, add)
+        try write(stream, ssrc: ssrc, muted: muted, requestID: requestID, header: requestHeader)
     }
 
     @discardableResult
     public static func confirmRegistration(
         from data: Data, stream: Stream, ssrc: UInt32, muted: Bool, requestID: UInt64
     ) throws -> Bool {
-        guard ssrc > 0 else { throw MeetCallWire.WireError.malformedResponse }
-        guard let echoed = try confirm(
-            from: data, stream: stream, muted: muted, requestID: requestID, variant: 5
-        ) else { return false }
-        let source = try MeetProto.payload(8, echoed)
-        var values = ProtoFieldScan.varintValues(ofField: 1, in: source)
-        for packed in ProtoFieldScan.payloads(ofField: 1, in: source) {
-            values += try packedSSRCs(packed)
-        }
-        guard values == [UInt64(ssrc)], ssrc > 0 else { throw MeetCallWire.WireError.malformedResponse }
-        return true
+        try confirm(from: data, stream: stream, ssrc: ssrc, muted: muted, requestID: requestID)
     }
 
     private static func packedSSRCs(_ data: Data) throws -> [UInt64] {
@@ -118,7 +89,7 @@ public enum MeetAudioStreamWire {
     }
 
     public static func matchesRequest(_ data: Data, requestID: UInt64) -> Bool {
-        data.count <= 1_000_000 && (try? MeetProto.value(1, data)) == requestID
+        MeetDataBridge.read(data) { kibble_meet_audio_matches($0, requestID) }
     }
 
     /// Fixed enum diagnostics only: never server descriptions or identifiers.
@@ -137,38 +108,35 @@ public enum MeetAudioStreamWire {
             + "; stream echoes " + String(echoes)
     }
 
+    private static func write(
+        _ stream: Stream, ssrc: UInt32?, muted: Bool, requestID: UInt64, header: Data
+    ) throws -> Data {
+        var frame = Data()
+        let command = KibbleMeetAudioCommand(
+            request: requestID, ssrc: ssrc ?? 0, registration: ssrc != nil, muted: muted
+        )
+        let status = withUnsafeMutablePointer(to: &frame) { output in
+            stream.withIdentity { identity in
+                MeetDataBridge.read(header) {
+                    kibble_meet_audio_write(identity, command, $0, output, MeetDataBridge.append)
+                }
+            }
+        }
+        try MeetDataBridge.check(status)
+        return frame
+    }
+
     private static func confirm(
-        from data: Data, stream: Stream, muted: Bool, requestID: UInt64, variant: Int
-    ) throws -> Data? {
-        guard validRequestID(requestID), data.count <= 1_000_000 else {
-            throw MeetCallWire.WireError.malformedResponse
+        from data: Data, stream: Stream, ssrc: UInt32?, muted: Bool, requestID: UInt64
+    ) throws -> Bool {
+        let command = KibbleMeetAudioCommand(
+            request: requestID, ssrc: ssrc ?? 0, registration: ssrc != nil, muted: muted
+        )
+        let result = stream.withIdentity { identity in
+            MeetDataBridge.read(data) { kibble_meet_audio_confirm($0, identity, command) }
         }
-        try MeetProto.validate(data)
-        guard try MeetProto.value(1, data) == requestID else {
-            throw MeetCallWire.WireError.malformedResponse
-        }
-        let status = try MeetProto.payload(4, data)
-        try MeetProto.validate(status)
-        let code = try ProtoFieldScan.fields(in: status).fields.contains { $0.number == 1 }
-            ? MeetProto.value(1, status) : 0
-        guard code == 0 else { throw MeetCallWire.WireError.malformedResponse }
-        let variants = ProtoFieldScan.fields(in: data).fields.filter { [2, 3, 5].contains($0.number) }
-        guard variants.count == 1, variants[0].number == variant else {
-            throw MeetCallWire.WireError.malformedResponse
-        }
-        let modify = try MeetProto.payload(variant, data)
-        let header = try MeetProto.payload(1, modify)
-        guard try MeetProto.value(1, header) == 1 else { throw MeetCallWire.WireError.malformedResponse }
-        // Bah/vWg validate status; x5g/z5g return a repeated list and C5g
-        // explicitly resolves an empty list. Do not invent an echoed state.
-        guard ProtoFieldScan.fields(in: modify).fields.contains(where: { $0.number == 4 }) else {
-            return nil
-        }
-        let echoed = try MeetProto.payload(4, modify)
-        guard try stream.matches(echoed) else { throw MeetCallWire.WireError.malformedResponse }
-        let flag = try muteFlag(echoed)
-        guard flag == (muted ? 1 : 0) else { throw MeetCallWire.WireError.malformedResponse }
-        return echoed
+        try MeetDataBridge.check(result.status)
+        return result.echo
     }
 
     private static func muteFlag(_ data: Data) throws -> UInt64 {
@@ -177,10 +145,6 @@ public enum MeetAudioStreamWire {
         try MeetProto.validate(state)
         guard ProtoFieldScan.fields(in: state).fields.contains(where: { $0.number == 1 }) else { return 0 }
         return try MeetProto.value(1, state)
-    }
-
-    private static func validRequestID(_ value: UInt64) -> Bool {
-        (1 ... UInt64(UInt32.max)).contains(value)
     }
 
     private static func validIdentifier(_ value: String) -> Bool {
@@ -217,19 +181,24 @@ public extension MeetAudioStreamWire {
         guard let echo = try? MeetProto.payload(4, operation) else {
             return (checks + ["stream echo missing or invalid"]).joined(separator: "; ")
         }
-        let own = stream.identity
-        for (field, label) in [(1, "direction"), (2, "media kind")] {
+        for (field, label, expected) in [(1, "direction", UInt64(2)), (2, "media kind", UInt64(1))] {
             checks.append(label + " " + diagnosticValue(
-                try? MeetProto.value(field, echo), expected: try? MeetProto.value(field, own)
+                try? MeetProto.value(field, echo), expected: expected
             ))
         }
-        for (field, label) in [(3, "session"), (4, "stream"), (5, "conference")] {
+        for (field, label, expected) in [
+            (3, "session", stream.sessionID), (4, "stream", stream.streamID), (
+                5,
+                "conference",
+                stream.conferenceID
+            )
+        ] {
             if field != 4, let inherited = try? contextIsInherited(field, echo), inherited {
                 checks.append(label + " inherited from current call")
                 continue
             }
             checks.append(label + " " + diagnosticValue(
-                try? MeetProto.text(field, echo), expected: try? MeetProto.text(field, own)
+                try? MeetProto.text(field, echo), expected: expected
             ))
         }
         checks.append("mute " + diagnosticValue(try? muteFlag(echo), expected: muted ? 1 : 0))

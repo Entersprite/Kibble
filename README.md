@@ -1,6 +1,9 @@
 # Kibble
 
-A native Google Chat client for macOS, written in Swift and SwiftUI.
+A native Google Chat client for macOS, built with Swift and SwiftUI. The embedded
+Rust account service handles Google Chat and Meet protocol work, account sync,
+and durable storage through the shared `ChatAPI` contract. Swift handles macOS
+integration and native media.
 
 Visit [kibble.chat](https://kibble.chat/) for screenshots, features, and installation instructions.
 
@@ -35,6 +38,13 @@ replaced by hand once.
 
 ## Build
 
+Install Rust 1.86 or later with [rustup](https://rustup.rs/) and add the Apple
+targets used by the shared core archive.
+
+```bash
+rustup target add aarch64-apple-darwin x86_64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+```
+
 ```bash
 ./scripts/bootstrap.sh       # checks the toolchain; changes nothing
 ./scripts/create-dev-cert.sh # once: a stable signing identity, so Keychain access survives rebuilds
@@ -42,8 +52,21 @@ replaced by hand once.
 ./scripts/build.sh           # builds the app (--fast skips signing)
 ```
 
-`./scripts/test.sh` runs the architecture checks and each package's quiet tests, and
-`./scripts/lint.sh` runs SwiftLint. Both must pass.
+Normal launches use the Rust account service. A Debug build accepts
+`--swift-account-service` for comparison with the previous service.
+
+`./scripts/test.sh` runs Rust tests, architecture checks, and the Swift packages'
+quiet tests. `./scripts/lint.sh` runs SwiftLint.
+
+Run `./scripts/build-rust-core.sh` before invoking SwiftPM directly on a package
+that depends on `GChatBridgeCore` or `ChatService`. On Linux, add the absolute
+paths to `Packages/GChatBridgeCore/Artifacts/native`,
+`Packages/ChatService/Artifacts/native`, and
+`Packages/ChatService/Artifacts/Storage/native` to `PKG_CONFIG_PATH`.
+
+With `rust-anything@5.0.1` installed, `./scripts/rust-parity/run.sh` compares the
+Rust-backed provider parsers, WebChannel lifecycle, and Meet media and activity codecs
+with the original Swift implementations.
 
 Tests that display native windows, sheets or floating panels are disabled by
 default, including with a direct `swift test`. Run `./scripts/test.sh --ui` for

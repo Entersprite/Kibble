@@ -5,8 +5,10 @@ import sys
 
 GRAPHS = {
     "ChatService": {
-        "ChatService": {"ChatAPI", "ChatKit", "ChatRules"},
-        "ChatServiceStorage": {"ChatService", "ChatAPI", "ChatKit", "ChatRules", "ChatPersistence", "GRDB"},
+        "ChatService": {"ChatAPI", "ChatKit", "ChatRules", "KibbleServiceFFI"},
+        "ChatServiceStorage": {"ChatService", "ChatAPI", "ChatKit", "ChatRules", "ChatPersistence", "GRDB", "KibbleStorageFFI"},
+        "KibbleServiceFFI": set(),
+        "KibbleStorageFFI": set(),
     },
     "SyncEngine": {
         "ChatPersistence": {"ChatKit", "ChatRules", "GRDB"},

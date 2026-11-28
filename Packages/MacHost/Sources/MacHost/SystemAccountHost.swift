@@ -21,8 +21,11 @@ public final class SystemAccountHost {
     /// account signed in. Nothing was installed; the account still waits.
     public internal(set) var refusedSignIn: String?
     var service: ChatService?
+    var nativeService: NativeServiceEndpoint?
+    var nativeNotifications: NativeNotificationPump?
+    var nativeCalls: NativeCallPump?
     var registry: SQLiteAccountRegistry?
-    private let providers = FixtureAccountProviders()
+    let providers = FixtureAccountProviders()
     public let usesGoogleAccounts: Bool
     let callBindings = NativeAccountCallBindings()
     var diagnostics: DiagnosticReportStore?
@@ -38,6 +41,7 @@ public final class SystemAccountHost {
     var captureWindow: AccountSignInWindow?
     var generation = UUID()
     private let requestedDirectory: URL?
+    private let nativeInstallation: NativeAccountInstallation?
     private let notificationCenter: (any AccountNotificationDelivering)?
     private var notificationRouter: AccountNotificationRouter?
     private var notificationActions: ServiceNotificationActions?
@@ -47,13 +51,24 @@ public final class SystemAccountHost {
     public internal(set) var isDeletingUserData = false
     public private(set) var deviceNotificationPause: DeviceNotificationPause?
 
-    public init(
+    public convenience init(
         directory: URL? = nil, notifications: (any AccountNotificationDelivering)? = nil,
         usesGoogleAccounts: Bool = false
+    ) {
+        self.init(
+            directory: directory, notifications: notifications, usesGoogleAccounts: usesGoogleAccounts,
+            nativeInstallation: nil
+        )
+    }
+
+    init(
+        directory: URL? = nil, notifications: (any AccountNotificationDelivering)? = nil,
+        usesGoogleAccounts: Bool = true, nativeInstallation: NativeAccountInstallation?
     ) {
         self.usesGoogleAccounts = usesGoogleAccounts
         requestedDirectory = directory
         notificationCenter = notifications
+        self.nativeInstallation = nativeInstallation
     }
 
     var activeRuntimeCount: Int {
@@ -92,45 +107,26 @@ public final class SystemAccountHost {
         let generation = UUID()
         self.generation = generation
         defer { starting = false }
-        var acquired: (any ServiceOwnershipLease)?
         do {
             let directory = try serviceDirectory()
-            let ownership = try FileServiceOwnership(file: directory.appendingPathComponent("service.lock"))
-            let lease = try ownership.acquire()
-            acquired = lease
-            let instanceID = try LocalServiceIdentity.loadOrCreate(in: directory)
-            let registry = try SQLiteAccountRegistry(path: directory.appendingPathComponent("registry.sqlite")
-                .path)
-            let accountProviders = try await makeProviders(
-                registry,
-                directory: directory,
-                instanceID: instanceID
-            )
-            try Task.checkCancellation()
-            let service = try makeService(
-                registry: registry, providers: accountProviders, directory: directory,
-                lease: lease, instanceID: instanceID
-            )
-            self.service = service
-            self.registry = registry
-            try await service.restore()
-            guard generation == self.generation, !Task.isCancelled else {
-                await service.shutdown()
-                return
+            let endpoint: any ServiceEndpoint
+            if let nativeInstallation {
+                endpoint = try await startNativeService(in: directory, installation: nativeInstallation)
+            } else {
+                endpoint = try await startSwiftService(in: directory)
             }
-            let workspace = try await makeWorkspace(service: service, directory: directory)
+            try Task.checkCancellation()
+            let workspace = try await makeWorkspace(service: endpoint, directory: directory)
+            try Task.checkCancellation()
             workspace.setViewing(active: active, windowOpen: open, minimized: minimized)
             workspace.setDeviceActive(deviceActive)
             self.workspace = workspace
             workspace.start()
-            await loadDefaults(service: service)
+            await loadDefaults(service: endpoint)
             error = nil
         } catch {
-            guard generation == self.generation else { acquired?.release(); return }
-            await service?.shutdown()
-            service = nil
-            registry = nil
-            acquired?.release()
+            await stopService()
+            guard generation == self.generation else { return }
             reportStartFailure()
         }
     }
@@ -159,60 +155,8 @@ public final class SystemAccountHost {
             : "The account demo could not start. Close it and try again."
     }
 
-    private func makeService(
-        registry: SQLiteAccountRegistry, providers: any AccountProviderFactory, directory: URL,
-        lease: any ServiceOwnershipLease, instanceID: ServiceInstanceID
-    ) throws -> ChatService {
-        let notificationHost = makeNotificationHost(service: instanceID, directory: directory)
-        let preferenceNamespace = try ServiceCodec.encode(instanceID).base64EncodedString() + "."
-        return ChatService(
-            registry: registry,
-            storage: SQLiteServiceStorageFactory(directory: directory.appendingPathComponent("service")),
-            providers: providers,
-            transferFiles: DirectoryTransferStorageFactory(directory: directory
-                .appendingPathComponent("transfers")),
-            linkCustody: custody, ownership: GrantedFixtureOwnership(lease: lease),
-            policies: NativeAccountPolicies(
-                base: registry,
-                namespace: preferenceNamespace,
-                preferenceSuite: usesGoogleAccounts ? nil : "com.entersprite.kibble.multi-account-fixture"
-            ),
-            notificationHost: notificationHost,
-            instanceID: instanceID
-        )
-    }
-
-    private func makeProviders(
-        _ registry: SQLiteAccountRegistry, directory: URL, instanceID: ServiceInstanceID
-    ) async throws -> any AccountProviderFactory {
-        let accountProviders: any AccountProviderFactory
-        if usesGoogleAccounts {
-            deviceID = try ServiceDeviceID(FileNotificationSettingsStore(
-                directory: SystemLaunchServices.supportDirectory()
-            ).deviceID())
-            let custody = try LocalAccountCustody(
-                storage: KeychainSecretStorage(service: KeychainCredentialStore.defaultService),
-                instanceID: instanceID
-            )
-            self.custody = custody
-            try await migrateLegacy(
-                into: directory,
-                instance: instanceID,
-                registry: registry,
-                custody: custody
-            )
-            accountProviders = NativeAccountProviders(
-                custody: custody, directory: directory.appendingPathComponent("providers"),
-                device: deviceID, bindings: callBindings, diagnostics: diagnostics
-            )
-        } else {
-            try seed(registry, directory: directory)
-            accountProviders = providers
-        }
-        return accountProviders
-    }
-
-    private func makeWorkspace(service: ChatService, directory: URL) async throws -> AccountWorkspace {
+    private func makeWorkspace(service: any ServiceEndpoint, directory: URL) async throws
+        -> AccountWorkspace {
         let context = ServiceSessionContext(
             principalID: principalID, deviceID: deviceID,
             sessionID: ClientSessionID(UUID().uuidString), accounts: [], hasAllAccountAccess: true,
@@ -303,12 +247,10 @@ public extension SystemAccountHost {
         } catch { self.error = "The demo account is still catching up. Try again." }
     }
 
-    private func makeNotificationHost(
+    internal func makeNotificationHost(
         service: ServiceInstanceID, directory: URL
     ) -> LocalServiceNotificationHost? {
-        deviceNotificationPause = DeviceNotificationPause(store: FileDeviceNotificationPauseStore(
-            file: directory.appendingPathComponent("device-pause.json")
-        ))
+        loadDeviceNotificationPause(in: directory)
         return notificationCenter.map { center in
             LocalServiceNotificationHost(
                 service: service, device: deviceID, center: center,
@@ -317,6 +259,12 @@ public extension SystemAccountHost {
                 visibility: { [weak self] account in self?.notificationState(account) ?? .init(paused: true) }
             )
         }
+    }
+
+    internal func loadDeviceNotificationPause(in directory: URL) {
+        deviceNotificationPause = DeviceNotificationPause(store: FileDeviceNotificationPauseStore(
+            file: directory.appendingPathComponent("device-pause.json")
+        ))
     }
 
     /// The account's label on its alerts while several are connected.
@@ -373,22 +321,25 @@ public extension SystemAccountHost {
         await workspace?.stop()
         workspace = nil
         clients = nil
+        await stopService()
+        context = nil
+    }
+
+    private func stopService() async {
+        await nativeCalls?.stop()
+        nativeCalls = nil
+        await nativeNotifications?.stop()
+        nativeNotifications = nil
+        await nativeService?.shutdown()
         await service?.shutdown()
+        nativeService = nil
         service = nil
         registry = nil
         custody = nil
-        context = nil
     }
 
     var principalID: ServicePrincipalID {
         ServicePrincipalID(usesGoogleAccounts ? "local-owner" : "fixture-owner")
-    }
-}
-
-private struct GrantedFixtureOwnership: ServiceOwnership {
-    let lease: any ServiceOwnershipLease
-    func acquire() -> any ServiceOwnershipLease {
-        lease
     }
 }
 

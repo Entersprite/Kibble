@@ -1,0 +1,4 @@
+module KibbleCoreFFI {
+    header "KibbleCoreFFI.h"
+    export *
+}

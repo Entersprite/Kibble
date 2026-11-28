@@ -36,7 +36,7 @@ struct ProviderOrderingTests {
             checkpoint: nil
         )
         #expect(try storage.appendProviderBatch(third, canonicalEvents: third.events).events.isEmpty)
-        #expect(try storage.projection.message(newer.id)?.isDeleted == true)
+        #expect(try storage.recentHistory(in: newer.conversationID, limit: 10).first?.isDeleted == true)
     }
 
     @Test func explicitBackwardReadPositionsRemainValidMarkAsUnreadActions() throws {

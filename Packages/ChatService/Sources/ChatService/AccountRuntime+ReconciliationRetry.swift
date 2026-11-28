@@ -1,4 +1,3 @@
-import ChatAPI
 import ChatKit
 import Foundation
 
@@ -9,22 +8,18 @@ extension AccountRuntime {
         resource: ResourceSyncStatus.Resource = .directory, conversation: Conversation.ID? = nil,
         _ operation: () async throws -> Void
     ) async {
-        for attempt in 0 ..< 3 {
-            guard !Task.isCancelled, !stopped, !quarantinedForSubscription else { return }
+        var attempt = 0
+        while !Task.isCancelled, !stopped, !quarantinedForSubscription {
             do {
                 try await operation()
                 return
             } catch {
-                if error as? ServiceFailure == .overloaded, attempt < 2 {
-                    do {
-                        try await Task.sleep(for: .milliseconds(250 * (1 << attempt)))
-                    } catch {
-                        return
-                    }
-                } else {
+                guard let delay = RuntimeLifecycle.reconciliationDelay(after: error, attempt: attempt) else {
                     await reconciliationFailed(error, resource: resource, conversation: conversation)
                     return
                 }
+                do { try await Task.sleep(for: delay) } catch { return }
+                attempt += 1
             }
         }
     }

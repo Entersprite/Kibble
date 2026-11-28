@@ -6,7 +6,7 @@ extension AccountRuntime {
     func dispatchDetails(
         _ request: ServiceRequest,
         backend: any ChatBackend,
-        epoch: UUID
+        epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         switch request.operation {
         case GetMessagePins.operation:
@@ -55,7 +55,7 @@ extension AccountRuntime {
     }
 
     private func previewResult(
-        _ payload: GetConversationPreview, backend: any ChatBackend, epoch: UUID
+        _ payload: GetConversationPreview, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         let value = try await mediaQuery(epoch: epoch, urgency: WorkUrgency(interactive: true)) {
             let preview = try await backend.conversationPreview(payload.conversationID)
@@ -72,7 +72,7 @@ extension AccountRuntime {
     }
 
     private func dispatchDetailActions(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         switch request.operation {
         case GetMembership.operation:

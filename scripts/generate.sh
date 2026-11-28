@@ -3,4 +3,5 @@
 # or adding files outside the SwiftPM package.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+./scripts/build-rust-core.sh
 exec xcodegen generate

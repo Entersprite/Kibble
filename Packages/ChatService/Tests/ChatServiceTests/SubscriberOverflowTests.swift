@@ -35,7 +35,7 @@ struct SubscriberOverflowTests {
             }
         }
         #expect(markers == (0 ..< 10).map { "Burst \($0)" })
-        #expect(await runtime.subscribers.isEmpty)
+        #expect(await !runtime.hasSubscribers)
         #expect(await harness.service.activeRuntimeCount == 2)
         await harness.service.shutdown()
     }

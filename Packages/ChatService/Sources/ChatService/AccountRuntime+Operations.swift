@@ -4,7 +4,7 @@ import Foundation
 
 extension AccountRuntime {
     func performOperation(
-        _ id: ServiceOperationID, request: ServiceRequest, epoch: UUID,
+        _ id: ServiceOperationID, request: ServiceRequest, epoch: RuntimeEpoch,
         authorize: () throws -> Void = {},
         perform: @Sendable () async throws -> some Codable & Sendable
     ) async throws -> JSONValue {
@@ -28,18 +28,18 @@ extension AccountRuntime {
     }
 
     private func performAdmittedOperation(
-        _ id: ServiceOperationID, request: ServiceRequest, epoch: UUID,
+        _ id: ServiceOperationID, request: ServiceRequest, epoch: RuntimeEpoch,
         authorize: () throws -> Void,
         perform: @Sendable () async throws -> some Codable & Sendable
     ) async throws -> JSONValue {
         let operation = try storage.reserve(id, request: request)
-        switch operation.state {
-        case "succeeded":
+        switch ServiceAdmission.operationState(operation.state) {
+        case .succeeded:
             guard let result = operation.result else { throw ServiceFailure.invalidResponse }
             return result
-        case "failed": throw operation.failure ?? ServiceFailure.internalFailure
-        case "accepted": break
-        default: throw ServiceFailure.operationUnknown
+        case .failed: throw operation.failure ?? ServiceFailure.internalFailure
+        case .accepted: break
+        case .dispatching, .unknown: throw ServiceFailure.operationUnknown
         }
         try checkEpoch(epoch)
         do {

@@ -1,5 +1,6 @@
 import Foundation
 import Synchronization
+internal import KibbleServiceFFI
 
 /// Whether a person is waiting for provider work. History reads of one
 /// conversation share one, so a request that joins a queued background read
@@ -45,15 +46,7 @@ actor AccountWorkAdmission {
         let background: Bool
     }
 
-    private struct Candidate {
-        let index: Int
-        let interactive: Bool
-    }
-
-    private let limit: Int
-    private let perOwnerLimit: Int
-    private let interactiveReserve: Int
-    private let maximumBypasses: Int
+    private let limits: KibbleWorkLimits
     private var active: [UUID: Admitted] = [:]
     private var ownerCounts: [UUID: Int] = [:]
     private var backgroundCounts: [UUID: Int] = [:]
@@ -69,10 +62,9 @@ actor AccountWorkAdmission {
     }
 
     init(limit: Int, perOwnerLimit: Int? = nil, interactiveReserve: Int = 0, maximumBypasses: Int = 4) {
-        self.limit = max(1, limit)
-        self.perOwnerLimit = max(1, perOwnerLimit ?? limit)
-        self.interactiveReserve = max(0, min(interactiveReserve, self.perOwnerLimit - 1, self.limit - 1))
-        self.maximumBypasses = max(0, maximumBypasses)
+        limits = kibble_work_limits(
+            max(0, limit), max(0, perOwnerLimit ?? limit), max(0, interactiveReserve), max(0, maximumBypasses)
+        )
     }
 
     func acquire(
@@ -137,9 +129,13 @@ actor AccountWorkAdmission {
     }
 
     private func admits(_ owner: UUID, interactive: Bool) -> Bool {
-        guard active.count < limit, ownerCounts[owner, default: 0] < perOwnerLimit else { return false }
-        return interactive || backgroundCount < limit - interactiveReserve
-            && backgroundCounts[owner, default: 0] < perOwnerLimit - interactiveReserve
+        kibble_work_admits(limits, usage, KibbleWorkUsage(
+            active: ownerCounts[owner, default: 0], background: backgroundCounts[owner, default: 0]
+        ), interactive)
+    }
+
+    private var usage: KibbleWorkUsage {
+        KibbleWorkUsage(active: active.count, background: backgroundCount)
     }
 
     private func admit(_ id: UUID, owner: UUID, interactive: Bool) {
@@ -152,7 +148,12 @@ actor AccountWorkAdmission {
     }
 
     private func admitWaiters() {
-        while let next = nextWaiter() {
+        while !order.isEmpty {
+            let next = nextWaiter()
+            guard next.found else { return }
+            if next.did_bypass {
+                waiting[order[next.bypassed]]?.bypasses += 1
+            }
             let id = order.remove(at: next.index)
             guard let waiter = waiting.removeValue(forKey: id) else { continue }
             admit(id, owner: waiter.owner, interactive: next.interactive)
@@ -160,31 +161,44 @@ actor AccountWorkAdmission {
         }
     }
 
-    /// The first interactive waiter that can start, unless the first background
-    /// waiter that can start was queued before it and has been passed over enough.
-    private func nextWaiter() -> Candidate? {
-        var urgent: Int?
-        var background: Int?
-        for (index, id) in order.enumerated() where urgent == nil || background == nil {
-            guard let waiter = waiting[id] else { continue }
-            let interactive = waiter.urgency?.isInteractive == true
-            if interactive, urgent == nil, admits(waiter.owner, interactive: true) {
-                urgent = index
-            } else if !interactive, background == nil, admits(waiter.owner, interactive: false) {
-                background = index
-            }
+    private func nextWaiter() -> KibbleWorkSelection {
+        let snapshot = QueueSnapshot(
+            order: order, waiting: waiting, ownerCounts: ownerCounts, backgroundCounts: backgroundCounts
+        )
+        defer { withExtendedLifetime(snapshot) {} }
+        let context = Unmanaged.passUnretained(snapshot).toOpaque()
+        return kibble_work_select(limits, usage, order.count, context) { context, index in
+            guard let context else { return KibbleWorkWaiter() }
+            let snapshot = Unmanaged<QueueSnapshot>.fromOpaque(context).takeUnretainedValue()
+            return snapshot.facts(at: index)
         }
-        guard let background else { return urgent.map { Candidate(index: $0, interactive: true) } }
-        guard let urgent else { return Candidate(index: background, interactive: false) }
-        if urgent < background {
-            return Candidate(index: urgent, interactive: true)
+    }
+
+    private final class QueueSnapshot {
+        private let order: [UUID]
+        private let waiting: [UUID: Waiter]
+        private let ownerCounts: [UUID: Int]
+        private let backgroundCounts: [UUID: Int]
+
+        init(
+            order: [UUID], waiting: [UUID: Waiter], ownerCounts: [UUID: Int], backgroundCounts: [UUID: Int]
+        ) {
+            self.order = order
+            self.waiting = waiting
+            self.ownerCounts = ownerCounts
+            self.backgroundCounts = backgroundCounts
         }
-        let passed = order[background]
-        guard let bypasses = waiting[passed]?.bypasses, bypasses < maximumBypasses else {
-            return Candidate(index: background, interactive: false)
+
+        func facts(at index: Int) -> KibbleWorkWaiter {
+            guard let waiter = waiting[order[index]] else { return KibbleWorkWaiter() }
+            return KibbleWorkWaiter(
+                owner: KibbleWorkUsage(
+                    active: ownerCounts[waiter.owner, default: 0],
+                    background: backgroundCounts[waiter.owner, default: 0]
+                ),
+                bypasses: waiter.bypasses, interactive: waiter.urgency?.isInteractive == true, present: true
+            )
         }
-        waiting[passed]?.bypasses = bypasses + 1
-        return Candidate(index: urgent, interactive: true)
     }
 
     private static func decremented(_ count: Int?) -> Int? {

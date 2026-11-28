@@ -39,7 +39,12 @@ public extension ChatStore {
     /// second toggle issued before that refresh would otherwise fold against a
     /// row `store.apply` has already superseded.
     func message(_ id: Message.ID) throws -> Message? {
-        try database.read { db in try Self.fetchMessage(id, db) }
+        try database.read { db in try Self.message(id, in: db) }
+    }
+
+    /// Reads a projected message within the caller's current store transaction.
+    static func message(_ id: Message.ID, in db: Database) throws -> Message? {
+        try fetchMessage(id, db)
     }
 
     func members() throws -> [Member] {

@@ -45,7 +45,7 @@ public extension MeetDeviceSession {
         defer { busy = false }
         guard !closed, mediaConnected, device?.joinState == 1 else { throw MeetDeviceSessionError.notJoined }
         try request.validateScope(space.name, observed: observed)
-        let response = try await send(request.method, body: request.body)
+        let response = try await exchangeDevice(.init(request.activity)) { request.body }
         return try MeetProto.decode(response.body)
     }
 
@@ -113,8 +113,9 @@ public extension MeetDeviceSession {
         guard name != device.name, name.hasPrefix(space.name + "/devices/") else {
             throw MeetCallWire.WireError.invalidIdentifier
         }
-        let body = try MeetDeviceWire.changeRole(device: name, cohost: cohost)
-        let reply = try await send("MeetingDeviceService/ChangeMeetingRole", body: body, isDevice: true)
+        let reply = try await exchangeDevice(.init(.role, targets: [name], enabled: cohost)) {
+            try MeetDeviceWire.changeRole(device: name, cohost: cohost)
+        }
         try Task.checkCancellation()
         guard !closed else { throw MeetDeviceSessionError.closed }
         try MeetDeviceWire.confirmRoleChange(reply.body, space: space.name, target: name, cohost: cohost)

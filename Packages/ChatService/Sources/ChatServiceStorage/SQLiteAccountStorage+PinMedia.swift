@@ -12,14 +12,7 @@ extension SQLiteAccountStorage: ServicePinnedMediaCatalog {
               messages.allSatisfy({ $0.conversationID == conversation && !$0.isDeleted })
         else { throw ServiceFailure.invalidResponse }
         try database.write { db in
-            let keeping = messages.map(\.id.rawValue)
-            let removed = keeping.isEmpty ? "" :
-                "AND originID NOT IN (\(databaseQuestionMarks(count: keeping.count)))"
-            try db.execute(sql: """
-            DELETE FROM serviceMediaReference WHERE originKind = 'pinMessage' AND conversationID = ? \(
-                removed
-            )
-            """, arguments: StatementArguments([conversation.rawValue] + keeping))
+            try DurableStorageCore.purgeMedia(.retainPins(conversation, messages.map(\.id)), in: db)
             for message in messages {
                 let sources = ProviderMediaSource.collect(
                     attachments: message.attachments, reactions: message.reactions,

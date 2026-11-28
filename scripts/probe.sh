@@ -14,6 +14,10 @@
 #   GCHAT_COOKIE_HEADER_PATH=path   read the header from somewhere else
 set -euo pipefail
 cd "$(dirname "$0")/.."
+./scripts/build-rust-core.sh
+if [[ "$(uname -s)" != Darwin ]]; then
+    export PKG_CONFIG_PATH="$PWD/Packages/GChatBridgeCore/Artifacts/native${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+fi
 
 cd Packages/GChatBridgeCore
 exec swift run gchat-probe "$@"

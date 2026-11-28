@@ -7,7 +7,7 @@ extension AccountRuntime {
         _ request: ServiceRequest,
         backend: any ChatBackend,
         context: ServiceSessionContext?,
-        epoch: UUID
+        epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         switch request.operation {
         case SendHint.operation:
@@ -37,7 +37,7 @@ extension AccountRuntime {
     }
 
     private func dispatchSend(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         let payload = try request.decodePayload(SendCommand.self)
         guard !SendHint.accepts(payload.command) else { throw ServiceFailure.invalidRequest }
@@ -73,7 +73,7 @@ extension AccountRuntime {
     }
 
     private func dispatchAppOpening(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         guard request.operation == OpenConversationApp.operation,
               capabilities.canManageConversationApps else { throw ServiceFailure.unsupportedOperation }
@@ -86,7 +86,7 @@ extension AccountRuntime {
     private func dispatchConversationMutation(
         _ request: ServiceRequest,
         backend: any ChatBackend,
-        epoch: UUID
+        epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         let payload = try request.decodePayload(MutateConversation.self)
         try authorizeManagementMutation(payload.mutation)

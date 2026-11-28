@@ -1,6 +1,5 @@
 import ChatAPI
 import ChatKit
-import ChatRules
 import Foundation
 
 /// Conversations waiting to be fetched again. Chats a client is viewing have
@@ -37,7 +36,7 @@ extension AccountRuntime {
             requestProfileRefresh(member)
         }
         scheduleContinuityEffects(for: event)
-        for effect in SyncReducer.reduce(event).effects {
+        for effect in ServiceReducer.effects(for: event) {
             switch effect {
             case .reloadConversations:
                 // A provider that owns checkpoints repairs a gap itself: its

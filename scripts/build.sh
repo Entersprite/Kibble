@@ -2,6 +2,7 @@
 # Build the app. Pass --fast to skip code signing for a quick typecheck.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+./scripts/build-rust-core.sh
 
 CONFIG="${CONFIG:-Debug}"
 # shellcheck source=dev-identity.sh

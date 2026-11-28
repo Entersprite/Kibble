@@ -67,6 +67,12 @@ struct CookieJar: Sendable, CustomStringConvertible {
         SessionCookies(cookies: cookies)
     }
 
+    fileprivate mutating func takeRotationSnapshot() -> SessionCookies? {
+        guard !rotations.isEmpty else { return nil }
+        rotations.removeAll(keepingCapacity: true)
+        return snapshot
+    }
+
     mutating func replaceCookies(_ replacements: [SessionCookies.Cookie], forDomains domains: Set<String>) {
         cookies.removeAll { $0.domain.map(domains.contains) ?? false }
         cookies.append(contentsOf: replacements)
@@ -76,6 +82,25 @@ struct CookieJar: Sendable, CustomStringConvertible {
     var description: String {
         "CookieJar(\(count) cookies, \(rotations.count) rotations: "
             + cookies.map(\.name).joined(separator: ", ") + ")"
+    }
+}
+
+/// Scoped cookie state for a trusted transport that owns synchronous callbacks.
+/// Its owner serializes access and persists changed snapshots in its vault.
+public struct ScopedCookieJar: Sendable {
+    private var jar: CookieJar
+
+    public init(_ cookies: SessionCookies) {
+        jar = CookieJar(cookies)
+    }
+
+    public func header(for url: URL) -> String? {
+        jar.header(for: url)
+    }
+
+    public mutating func absorb(_ fields: [String], from url: URL) -> SessionCookies? {
+        jar.absorb(setCookie: fields, from: url)
+        return jar.takeRotationSnapshot()
     }
 }
 

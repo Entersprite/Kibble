@@ -44,13 +44,10 @@ package extension ChatStore {
     }
 
     static func updateReactions(_ reactions: [Reaction], message: Message.ID, in db: Database) throws {
-        let existing = try String.fetchOne(
-            db, sql: "SELECT reactions FROM message WHERE id = ?", arguments: [message.rawValue]
-        )
-        if let existing, try Wire.value([Reaction].self, from: existing) != reactions {
+        if let changed = try changedReactionColumn(reactions, message: message, in: db) {
             try db.execute(
                 sql: "UPDATE message SET reactions = ? WHERE id = ?",
-                arguments: [Wire.json(reactions), message.rawValue]
+                arguments: [changed, message.rawValue]
             )
         }
     }
@@ -89,22 +86,10 @@ package extension ChatStore {
                 arguments: [localID, message.id.rawValue]
             )
         }
-        let incoming = try MessageRow(message)
-        if let stored = try MessageRow.fetchOne(db, key: incoming.id) {
-            // Raw columns are the fast path. JSON object ordering is not
-            // semantic, so differently encoded collections still compare
-            // against the entire domain value before publishing a change.
-            if incoming == stored {
-                try verifyMessageHistory(incoming.id, in: db)
-                return
-            }
-            if try stored.message == message {
-                try verifyMessageHistory(incoming.id, in: db)
-                return
-            }
+        if let incoming = try changedMessageRow(message, in: db) {
+            try incoming.upsert(db)
         }
-        try incoming.upsert(db)
-        try verifyMessageHistory(incoming.id, in: db)
+        try verifyMessageHistory(message.id.rawValue, in: db)
     }
 
     static func insertUnclearedMessageIfAbsent(_ message: Message, in db: Database) throws {
@@ -128,5 +113,70 @@ package extension ChatStore {
                 status.failedConversations
             ]
         )
+    }
+}
+
+public extension ChatStore {
+    static func changedReactionColumn(
+        _ reactions: [Reaction], message: Message.ID, in db: Database
+    ) throws -> String? {
+        let existing = try String.fetchOne(
+            db, sql: "SELECT reactions FROM message WHERE id = ?", arguments: [message.rawValue]
+        )
+        guard let existing, try Wire.value([Reaction].self, from: existing) != reactions else { return nil }
+        return try Wire.json(reactions)
+    }
+
+    /// Ordinary pushes preserve known reactions. A tombstone takes its own values.
+    static func messageKeepingReactions(_ message: Message, in db: Database) throws -> Message {
+        var kept = message
+        if !message.isDeleted, let stored = try String.fetchOne(
+            db, sql: "SELECT reactions FROM message WHERE id = ?", arguments: [message.id.rawValue]
+        ) {
+            kept.reactions = try Wire.value([Reaction].self, from: stored)
+        }
+        return kept
+    }
+
+    /// Encodes the existing row format after the caller has retired the echo.
+    /// A nil result means the transaction should verify history without rewriting the row.
+    static func changedMessageColumns(
+        _ message: Message, in db: Database
+    ) throws -> MessageProjectionColumns? {
+        try changedMessageRow(message, in: db).map(MessageProjectionColumns.init)
+    }
+
+    private static func changedMessageRow(_ message: Message, in db: Database) throws -> MessageRow? {
+        let incoming = try MessageRow(message)
+        if let stored = try MessageRow.fetchOne(db, key: incoming.id) {
+            // Alternate JSON key order can encode the same message.
+            if incoming == stored { return nil }
+            if try stored.message == message { return nil }
+        }
+        return incoming
+    }
+}
+
+public struct MessageProjectionColumns: Sendable {
+    public let reactions: String
+    public let attachments: String
+    public let mentions: String
+    public let links: String
+    public let cards: String
+    public let callStatus: String?
+    public let callMetadata: String?
+    public let content: String?
+    public let activity: String?
+
+    fileprivate init(_ row: MessageRow) {
+        reactions = row.reactions
+        attachments = row.attachments
+        mentions = row.mentions
+        links = row.links
+        cards = row.cards
+        callStatus = row.callStatus
+        callMetadata = row.callMetadata
+        content = row.content
+        activity = row.activity
     }
 }

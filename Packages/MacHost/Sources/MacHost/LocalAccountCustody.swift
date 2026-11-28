@@ -58,9 +58,17 @@ public actor LocalAccountCustody: AccountLinkCustody {
     /// Provider construction receives only the exact committed generation and
     /// refuses vault metadata for a different provider identity.
     public func credentialStore(for account: AccountRecord) async throws -> KeychainCredentialStore {
-        let store = try generationStore(account: account.id, generation: account.credentialGeneration)
+        try await credentialStore(
+            account: account.id, generation: account.credentialGeneration, expectedIdentity: account.selfID
+        )
+    }
+
+    func credentialStore(
+        account: ConnectedAccountID, generation: String, expectedIdentity: Member.ID
+    ) async throws -> KeychainCredentialStore {
+        let store = try generationStore(account: account, generation: generation)
         guard let identity = try await store.installedIdentity() else { throw ChatError.notAuthenticated }
-        guard identity == account.selfID else { throw ServiceFailure.notAuthorized }
+        guard identity == expectedIdentity else { throw ServiceFailure.notAuthorized }
         return store
     }
 

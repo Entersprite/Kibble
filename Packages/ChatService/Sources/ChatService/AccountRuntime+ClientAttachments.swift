@@ -17,8 +17,8 @@ extension AccountRuntime {
             let payload = try request.decodePayload(DetachAccountClient.self)
             if let lease = clientInterests[key]?.lease, lease.id == payload.attachmentID {
                 clientInterests[key]?.lease = nil
-                clientInterests[key]?.retainedUntil = now + .seconds(120)
-                closeAttachmentSubscriptions(lease.id)
+                clientInterests[key]?.retainedUntil = now + ClientInterestCore.fence
+                subscriptions.closeAttachment(lease.identity)
                 clientInterestsChanged()
             }
             return try ServiceCodec.value(ServiceUnit())
@@ -29,38 +29,33 @@ extension AccountRuntime {
     private func attachClient(
         _ request: ServiceRequest, key: ClientInterestKey, now: ContinuousClock.Instant
     ) throws -> JSONValue {
-        guard interestRevision < UInt64.max else {
+        guard ClientInterestCore.nextRevision(interestRevision) != nil else {
             clientInterestsChanged(); throw ServiceFailure.overloaded
         }
         let payload = try request.decodePayload(AttachAccountClient.self)
-        guard let deadline = request.header.deadline,
-              deadline.timeIntervalSinceNow > 0, deadline.timeIntervalSinceNow <= 60,
-              let generation = UInt64(payload.generation), generation > 0,
-              String(generation) == payload.generation else { throw ServiceFailure.invalidRequest }
-        if let current = clientInterests[key] {
-            guard generation >= current.generation else { throw ServiceFailure.clientAttachmentExpired }
-            if generation == current.generation {
-                guard var lease = current.lease else { throw ServiceFailure.clientAttachmentExpired }
-                lease.expires = now + .seconds(60)
-                clientInterests[key]?.lease = lease
-                clientInterests[key]?.retainedUntil = now + .seconds(120)
-                return try attachmentValue(lease.id)
-            }
-            if let previous = current.lease {
-                closeAttachmentSubscriptions(previous.id)
-            }
-        } else {
-            guard clientInterests.count < 256 else { throw ServiceFailure.overloaded }
-        }
-        guard clientInterests[key]?.lease != nil || clientInterests.values
-            .count(where: { $0.lease != nil }) < 64
-        else { throw ServiceFailure.overloaded }
-        let lease = ClientInterestLease(
-            id: ClientAttachmentID(UUID().uuidString),
-            expires: now + .seconds(60)
+        let generation = try ClientInterestCore.stamp(payload.generation, deadline: request.header.deadline)
+        let current = clientInterests[key]
+        let plan = try ClientInterestCore.attach(
+            generation, existing: current, retained: clientInterests.count,
+            leased: clientInterests.values.count(where: { $0.lease != nil })
         )
+        let expires = now + ClientInterestCore.lease
+        let retainedUntil = now + ClientInterestCore.fence
+        switch plan {
+        case .renew:
+            guard var lease = current?.lease else { throw ServiceFailure.internalFailure }
+            lease.expires = expires
+            clientInterests[key]?.lease = lease
+            clientInterests[key]?.retainedUntil = retainedUntil
+            return try attachmentValue(lease.id)
+        case .replace:
+            guard let previous = current?.lease else { throw ServiceFailure.internalFailure }
+            subscriptions.closeAttachment(previous.identity)
+        case .install: break
+        }
+        let lease = ClientInterestLease(expires: expires)
         clientInterests[key] = ClientInterestSlot(
-            generation: generation, retainedUntil: now + .seconds(120), lease: lease
+            generation: generation, retainedUntil: retainedUntil, lease: lease
         )
         clientInterestsChanged()
         startInterestSweep()
@@ -69,27 +64,21 @@ extension AccountRuntime {
 
     func validateAttachment(
         _ id: ClientAttachmentID?, context: ServiceSessionContext
-    ) throws -> ClientInterestKey {
+    ) throws -> (key: ClientInterestKey, identity: UUID) {
         let key = ClientInterestKey(context)
         guard let id, let lease = clientInterests[key]?.lease,
               lease.id == id, lease.expires > .now else { throw ServiceFailure.clientAttachmentExpired }
-        return key
-    }
-
-    func closeAttachmentSubscriptions(_ attachment: ClientAttachmentID) {
-        for (id, owner) in subscriberAttachments where owner == attachment {
-            subscribers.removeValue(forKey: id)?.finish(throwing: ServiceFailure.clientAttachmentExpired)
-            subscriberAttachments[id] = nil
-        }
+        return (key, lease.identity)
     }
 
     func expireClientInterests(at now: ContinuousClock.Instant) {
         var changed = false
         for (key, var slot) in clientInterests {
+            let expiry = ClientInterestCore.expiry(slot, at: now)
             if var lease = slot.lease {
-                if lease.expires <= now {
+                if expiry.retireLease {
                     slot.lease = nil
-                    closeAttachmentSubscriptions(lease.id)
+                    subscriptions.closeAttachment(lease.identity)
                     changed = true
                 } else {
                     let before = lease.typing.count
@@ -101,7 +90,7 @@ extension AccountRuntime {
                     slot.lease = lease
                 }
             }
-            clientInterests[key] = slot.lease == nil && slot.retainedUntil <= now ? nil : slot
+            clientInterests[key] = expiry.forgetSession ? nil : slot
         }
         if changed {
             clientInterestsChanged()
@@ -109,7 +98,8 @@ extension AccountRuntime {
     }
 
     private func attachmentValue(_ id: ClientAttachmentID) throws -> JSONValue {
-        try ServiceCodec.value(ClientAttachment(id: id, expiresAt: Date().addingTimeInterval(60)))
+        let expires = Date().addingTimeInterval(ClientInterestCore.leaseSeconds)
+        return try ServiceCodec.value(ClientAttachment(id: id, expiresAt: expires))
     }
 
     private func startInterestSweep() {

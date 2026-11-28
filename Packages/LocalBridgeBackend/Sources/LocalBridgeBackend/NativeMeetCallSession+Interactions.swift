@@ -90,12 +90,12 @@ extension NativeMeetCallSession {
         try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }
 
-    func inviteParticipant(_ member: String) async throws {
+    func inviteParticipant(_ member: String, requestID: UUID) async throws {
         guard ready, !closed, connection == nil else { throw MeetDeviceSessionError.busy }
         let task = Task {
             _ = await refresh?.result
             try await check()
-            try await device.inviteParticipant(calleeID: member)
+            try await device.inviteParticipant(calleeID: member, requestID: requestID)
             try await check()
         }
         connection = task
@@ -130,9 +130,9 @@ public extension MeetDMCallTrial {
         guard nativeScope == scope, native === session else { throw MeetDMCallTrialError.superseded }
     }
 
-    func inviteNativeParticipant(_ member: String, scope: UUID) async throws {
+    func inviteNativeParticipant(_ member: String, scope: UUID, requestID: UUID = UUID()) async throws {
         guard nativeScope == scope, let session = native else { throw MeetDMCallTrialError.superseded }
-        try await session.inviteParticipant(member)
+        try await session.inviteParticipant(member, requestID: requestID)
         guard nativeScope == scope, native === session else { throw MeetDMCallTrialError.superseded }
     }
 

@@ -13,15 +13,18 @@ public extension MeetDeviceSession {
                       && name.hasPrefix(space.name + "/devices/")
               }) else { throw MeetCallWire.WireError.invalidIdentifier }
         let state: UInt64 = admit ? 1 : 4
+        let reply = try await exchangeDevice(.init(
+            .respondToWaiting,
+            targets: targets,
+            enabled: admit,
+            bulk: bulk
+        )) {
+            bulk ? MeetDeviceWire.bulkJoinState(space: space.name, targets: targets, state: state)
+                : MeetDeviceWire.updateJoinState(device: targets[0], state: state)
+        }
+        try Task.checkCancellation()
+        guard !closed else { throw MeetDeviceSessionError.closed }
         if bulk {
-            let body = MeetDeviceWire.bulkJoinState(space: space.name, targets: targets, state: state)
-            let reply = try await send(
-                "MeetingDeviceService/BulkUpdateMeetingDevices",
-                body: body,
-                isDevice: true
-            )
-            try Task.checkCancellation()
-            guard !closed else { throw MeetDeviceSessionError.closed }
             return try MeetDeviceWire.confirmedBulkUpdates(
                 reply.body,
                 space: space.name,
@@ -31,10 +34,6 @@ public extension MeetDeviceSession {
             }
         }
         let target = targets[0]
-        let body = MeetDeviceWire.updateJoinState(device: target, state: state)
-        let reply = try await send("MeetingDeviceService/UpdateMeetingDevice", body: body, isDevice: true)
-        try Task.checkCancellation()
-        guard !closed else { throw MeetDeviceSessionError.closed }
         let confirmed = try MeetDeviceWire.device(from: reply.body, in: space.name)
         guard confirmed.name == target, confirmed.joinState == state, !admit || !confirmed.isDeleted else {
             throw MeetCallWire.WireError.malformedResponse

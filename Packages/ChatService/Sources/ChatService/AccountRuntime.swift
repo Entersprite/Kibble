@@ -16,9 +16,7 @@ actor AccountRuntime {
     private let onStatus: @Sendable (RuntimeStatus) async -> Void
     private let onFault: @Sendable (RuntimeFault) async -> Void
     let onProfile: @Sendable (AccountProfile) async -> Void
-    private var quarantined = false
-
-    private var stopDrained = false
+    private var lifecycle: RuntimeLifecycle
     private var stopWaiters: [CheckedContinuation<Void, Never>] = []
     let record: AccountRecord
     let storage: any ServiceAccountStorage
@@ -28,10 +26,9 @@ actor AccountRuntime {
     let providerStops: AccountWorkAdmission
     let providerWork: AccountWorkAdmission
     let callCleanupAdmission: AccountWorkAdmission
-    private var epoch = UUID()
 
-    var subscribers: [UUID: AsyncThrowingStream<Data, any Error>.Continuation] = [:]
-    var subscriberAttachments: [UUID: ClientAttachmentID] = [:]
+    let subscriptions = ServiceSubscriptions()
+    var hasSubscribers: Bool { !subscriptions.isEmpty }
     var clientInterests: [ClientInterestKey: ClientInterestSlot] = [:]
     var interestSweep: Task<Void, Never>?
     var interestPublisher: Task<Void, Never>?
@@ -44,7 +41,6 @@ actor AccountRuntime {
     var interestWaiters: [UUID: ClientInterestWaiter] = [:]
     var typingRefreshRequested: Set<ClientTypingTarget> = []
     var typingStartInFlight = false
-    var stopped = false
     var checkpointedBackend: (any ProviderCheckpointBackend)?
     var backend: (any ChatBackend)?
     var now: @Sendable () -> Date = { Date() }
@@ -113,6 +109,7 @@ actor AccountRuntime {
         onFault: @escaping @Sendable (RuntimeFault) async -> Void
     ) {
         self.instanceID = instanceID
+        lifecycle = RuntimeLifecycle(owner: instanceID)
         self.notificationHost = notificationHost
         self.notificationService = notificationService
         self.callReservations = callReservations
@@ -131,8 +128,8 @@ actor AccountRuntime {
         self.policies = policies
     }
 
-    func install(_ provider: AccountProvider, epoch: UUID) async -> Bool {
-        guard self.epoch == epoch, !stopped, !Task.isCancelled else { return false }
+    func install(_ provider: AccountProvider, epoch: RuntimeEpoch) async -> Bool {
+        guard isCurrent(epoch) else { return false }
         let backend = provider.backend
         now = provider.now
         self.backend = backend
@@ -141,7 +138,7 @@ actor AccountRuntime {
         }
         capabilities = installedCapabilities(from: backend)
         if let source = backend as? any ProviderCheckpointBackend, await source.usesProviderCheckpoints() {
-            guard self.epoch == epoch, !stopped, !Task.isCancelled else { return false }
+            guard isCurrent(epoch) else { return false }
             guard storage is any ServiceProviderCheckpointStorage else {
                 await quarantine(.storage)
                 return false
@@ -149,7 +146,7 @@ actor AccountRuntime {
             checkpointedBackend = source
             consumer = Task { [weak self] in await self?.consumeProviderBatches(from: source, epoch: epoch) }
         } else {
-            guard self.epoch == epoch, !stopped, !Task.isCancelled else { return false }
+            guard isCurrent(epoch) else { return false }
             let events = backend.events
             consumer = Task { [weak self] in
                 for await event in events {
@@ -169,7 +166,7 @@ actor AccountRuntime {
         invalidateCallFacts(for: event)
         let cursor = try storage.append(event, live: live)
         callDirectoryChanged(by: event)
-        if !SyncReducer.reduce(event).effects.isEmpty {
+        if ServiceReducer.hasEffects(for: event) {
             notificationsChanged()
         }
         invalidateMediaQueries(for: event)
@@ -189,9 +186,7 @@ actor AccountRuntime {
     }
 
     func quarantine(_ fault: RuntimeFault) async {
-        guard !quarantined, !stopped else { return }
-        quarantined = true
-        epoch = UUID()
+        guard lifecycle.beginQuarantine() else { return }
         connection = .disconnected(reason: nil, issue: nil)
         consumer?.cancel()
         notificationJob?.cancel()
@@ -207,29 +202,21 @@ actor AccountRuntime {
         for request in binaryRequests.values {
             request.cancel()
         }
-        for subscriber in subscribers
-            .values {
-            subscriber.finish(throwing: ServiceFailure.accountCleanupPending)
-        }
-        subscribers.removeAll()
+        subscriptions.finishAll(error: .accountCleanupPending)
         // The callback records/schedules recovery and returns without awaiting
         // teardown, which must be able to drain this consumer/startup task.
         await onFault(fault)
     }
 
     func stop() async {
-        if stopped {
-            if !stopDrained {
-                await withCheckedContinuation { stopWaiters.append($0) }
-            }
+        switch lifecycle.beginStop() {
+        case .finished: return
+        case .wait:
+            await withCheckedContinuation { stopWaiters.append($0) }
             return
+        case .begin: break
         }
-        stopped = true
-        for subscriber in subscribers.values {
-            subscriber.finish(throwing: ServiceFailure.accountDisabled)
-        }
-        subscribers.removeAll()
-        epoch = UUID()
+        subscriptions.finishAll(error: .accountDisabled)
         startup?.cancel()
         consumer?.cancel()
         let effects = [worldRefresh, backfill, notificationJob, profileRefresh, callDirectoryRefresh]
@@ -253,7 +240,7 @@ actor AccountRuntime {
         calls = [:]; callStops = []; callDirectoryRefresh = nil; callDirectoryDirty = false
         worldRefresh = nil; historyRefresh = HistoryRefreshLanes(); backfill = nil; profileRefresh = nil
         pendingSelf = nil; backfillHeads.removeAll(); historyVersions.removeAll()
-        clientInterests.removeAll(); subscriberAttachments.removeAll()
+        clientInterests.removeAll()
         interestSweep = nil; interestPublisher = nil; interestFault = nil; typingRefreshRequested.removeAll()
         reads = AccountReadState()
         checkpointedBackend = nil
@@ -262,7 +249,7 @@ actor AccountRuntime {
         consumer = nil
         connection = .disconnected(reason: nil, issue: nil)
         _ = try? storage.append(.connectionStateChanged(.disconnected(reason: nil, issue: nil)), live: false)
-        stopDrained = true
+        lifecycle.didDrain()
         let waiting = stopWaiters
         stopWaiters.removeAll()
         for waiter in waiting {
@@ -272,20 +259,11 @@ actor AccountRuntime {
 }
 
 extension AccountRuntime {
-    func ingest(_ event: ChatEvent, epoch: UUID) async {
-        guard self.epoch == epoch, !stopped, !quarantined else { return }
-        switch event {
-        case .backendError(.notAuthenticated), .backendError(.sessionExpired):
+    func ingest(_ event: ChatEvent, epoch: RuntimeEpoch) async {
+        guard lifecycle.accepts(epoch) else { return }
+        guard RuntimeLifecycle.acceptsProviderEvent(event, accountMember: record.selfID) else {
             await quarantine(.authentication)
             return
-        case let .resourceSyncChanged(status)
-            where status.error == .sessionExpired:
-            await quarantine(.authentication)
-            return
-        case let .selfIdentified(member) where member.id != record.selfID:
-            await quarantine(.authentication)
-            return
-        default: break
         }
         do {
             invalidateQueries(for: event)
@@ -322,11 +300,23 @@ extension AccountRuntime {
     }
 
     var quarantinedForSubscription: Bool {
-        quarantined
+        lifecycle.quarantined
     }
 
-    var currentEpoch: UUID {
-        epoch
+    var stopped: Bool {
+        lifecycle.stopped
+    }
+
+    var currentEpoch: RuntimeEpoch {
+        lifecycle.epoch
+    }
+
+    func beginStartup() -> RuntimeEpoch? {
+        lifecycle.beginStartup()
+    }
+
+    func requireRuntimeAccess(_ epoch: RuntimeEpoch? = nil, transport: Bool = false) throws {
+        try lifecycle.requireAccess(epoch ?? currentEpoch, transport: transport)
     }
 
     func publishProviderStatus() async {
@@ -341,7 +331,11 @@ extension AccountRuntime {
         await onStatus(RuntimeStatus(connection: connection, capabilities: capabilities))
     }
 
-    func isCurrent(_ epoch: UUID) -> Bool {
-        self.epoch == epoch && !stopped && !quarantined && !Task.isCancelled
+    func isCurrent(_ epoch: RuntimeEpoch) -> Bool {
+        acceptsRuntimeEpoch(epoch) && !Task.isCancelled
+    }
+
+    func acceptsRuntimeEpoch(_ epoch: RuntimeEpoch) -> Bool {
+        lifecycle.accepts(epoch)
     }
 }

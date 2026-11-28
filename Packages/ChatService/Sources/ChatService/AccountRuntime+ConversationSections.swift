@@ -4,7 +4,7 @@ import Foundation
 
 extension AccountRuntime {
     func dispatchConversationSections(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         switch request.operation {
         case GetConversationSections.operation:
@@ -21,7 +21,7 @@ extension AccountRuntime {
     }
 
     private func moveConversationToSection(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         guard capabilities.canMoveConversationSections else { throw ServiceFailure.unsupportedOperation }
         let payload = try request.decodePayload(MoveConversationToSection.self)
@@ -35,7 +35,7 @@ extension AccountRuntime {
     }
 
     private func changeConversationSections(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         guard capabilities.canManageConversationSections else { throw ServiceFailure.unsupportedOperation }
         let result: JSONValue
@@ -61,7 +61,7 @@ extension AccountRuntime {
     }
 
     private func updateConversationSection(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         guard capabilities.canEditConversationSections else { throw ServiceFailure.unsupportedOperation }
         let payload = try request.decodePayload(UpdateConversationSection.self)
@@ -75,7 +75,7 @@ extension AccountRuntime {
     }
 
     private func readConversationSections(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         guard capabilities.canReadConversationSections else { throw ServiceFailure.unsupportedOperation }
         _ = try request.decodePayload(GetConversationSections.self)

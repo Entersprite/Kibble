@@ -7,7 +7,7 @@ extension AccountRuntime {
         _ request: ServiceRequest,
         backend: any ChatBackend,
         context: ServiceSessionContext?,
-        epoch: UUID
+        epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         switch request.operation {
         case SetMessagePinned.operation, GetStarredMessages.operation, SetMessageStarred.operation,

@@ -219,8 +219,9 @@ final class NativeAccountCallCoordinator {
             let workspace = host.workspace
             let current = Set(workspace?.accounts.compactMap { account -> ConnectedAccountID? in
                 guard let environment = workspace?.environment(for: account.id),
-                      let binding = host.callBindings.binding(for: account) else { return nil }
-                if presentations[account.id]?.environment !== environment {
+                      let binding = presentationBinding(for: account) else { return nil }
+                if presentations[account.id]?.environment !== environment
+                    || presentations[account.id]?.binding !== binding {
                     presentations.removeValue(forKey: account.id)?.stop()
                     let id = account.id
                     presentations[account.id] = NativeAccountCallPresentation(
@@ -245,5 +246,12 @@ final class NativeAccountCallCoordinator {
                 presentations.removeValue(forKey: id)?.stop()
             }
         } onChange: { [weak self] in Task { @MainActor [weak self] in self?.observe() } }
+    }
+
+    private func presentationBinding(for account: AccountSummary) -> NativeAccountCallBinding? {
+        if host.nativeCalls != nil, let revision = account.revision {
+            return host.callBindings.hostedBinding(account: account.id, revision: revision)
+        }
+        return host.callBindings.binding(for: account)
     }
 }

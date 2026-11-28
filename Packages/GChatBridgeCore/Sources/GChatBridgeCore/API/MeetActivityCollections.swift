@@ -1,4 +1,5 @@
 import Foundation
+internal import KibbleCoreFFI
 
 public enum MeetActivityCollections {
     public struct HostAccess: Sendable {
@@ -38,8 +39,13 @@ public enum MeetActivityCollections {
     }
 
     public static func sync(space: String) -> Data {
-        [2, 4, 5, 6, 7, 8, 9, 10]
-            .reduce(MeetProto.string(1, space)) { $0 + MeetProto.bytes(UInt64($1), Data()) }
+        var result = Data()
+        withUnsafeMutablePointer(to: &result) { output in
+            MeetDataBridge.read(Data(space.utf8)) {
+                kibble_meet_activity_sync($0, output, MeetDataBridge.append)
+            }
+        }
+        return result
     }
 
     public static func decode(_ body: Data, space: String) throws -> Snapshot {
@@ -54,122 +60,68 @@ public enum MeetActivityCollections {
 
     private static func snapshot(_ body: Data, space: String, isolatingFailures: Bool) throws -> Snapshot {
         let data = try MeetProto.decode(body)
-        var result = Snapshot()
-        result.resourceSpace = space
-        for field in [1, 3, 4, 5, 6, 7, 8, 9] {
-            do {
-                guard let full = try full(field, data) else { continue }
-                let version = try MeetCallCollectionsWire.version(full)
-                try assign(field, full: full, space: space, result: &result)
-                result.versions[field] = version
-            } catch {
-                guard isolatingFailures else { throw error }
-                result.unavailableFields.insert(field)
+        var builder = SnapshotBuilder()
+        builder.snapshot.resourceSpace = space
+        let status = withUnsafeMutablePointer(to: &builder) { output in
+            MeetDataBridge.read(data) { input in
+                MeetDataBridge.read(Data(space.utf8)) { space in
+                    kibble_meet_activity_snapshot(input, space, isolatingFailures, output, collect)
+                }
             }
         }
-        return result
+        try MeetDataBridge.check(status)
+        builder.snapshot.messages = builder.rows[3]
+        builder.snapshot.polls = builder.rows[4]
+        builder.snapshot.pollSeries = builder.rows[5]
+        builder.snapshot.questions = builder.rows[6]
+        builder.snapshot.questionSeries = builder.rows[7]
+        builder.snapshot.users = builder.rows[9]
+        return builder.snapshot
     }
 
-    private static func assign(_ field: Int, full: Data, space: String, result: inout Snapshot) throws {
-        if [1, 8].contains(field) {
-            try assignSingle(field, full: full, space: space, result: &result); return
-        }
-        let values = try collectionValues(full, field: field, space: space)
-        if (4 ... 7).contains(field) {
-            result.globalResources[field] = Set(values.compactMap { text(1, $0) }.filter {
-                isGlobalResource($0, field: field)
-            })
-        }
-        switch field {
-        case 3: result.messages = values
-        case 4: result.polls = values
-        case 5: result.pollSeries = values
-        case 6: result.questions = values
-        case 7: result.questionSeries = values
-        case 9: result.users = values
-        default: break
-        }
+    private struct SnapshotBuilder {
+        var snapshot = Snapshot()
+        var rows: [Int: [Data]] = [:]
     }
 
-    private static func collectionValues(_ full: Data, field: Int, space: String) throws -> [Data] {
-        let values = ProtoFieldScan.payloads(ofField: 2, in: full)
-        guard values.count <= 256 else { throw MeetCallWire.WireError.malformedResponse }
-        for value in values {
-            try validateResource(value, field: field, space: space)
-        }
-        guard Set(values.compactMap { text(1, $0) }).count == values.count else {
-            throw MeetCallWire.WireError.malformedResponse
-        }
-        return values
-    }
-
-    private static func assignSingle(_ field: Int, full: Data, space: String, result: inout Snapshot) throws {
-        // Native Meet explicitly accepts a breakout FULL with SyncMetadata only.
-        // It is a known-empty collection, unlike absent/unmodified state.
-        if field == 8, !has(2, full) {
-            result.breakout = Data(); return
-        }
-        let payload = try MeetProto.payload(2, full)
-        if field == 1 {
-            guard try MeetProto.text(1, payload) == space
-            else { throw MeetCallWire.WireError.malformedResponse }
-            result.space = payload
-        } else {
-            let rooms = repeated(4, payload)
-            guard rooms.count <= 100 else { throw MeetCallWire.WireError.malformedResponse }
-            for room in rooms {
-                try validateResource(room, field: 8, space: space)
+    private static let collect: KibbleMeetVisitActivityCollection = { output, value in
+        guard let output, let row = value?.pointee, let field = Int(exactly: row.field) else { return }
+        let result = output.assumingMemoryBound(to: SnapshotBuilder.self)
+        switch Int(row.kind) {
+        case KIBBLE_MEET_ACTIVITY_FULL:
+            result.pointee.snapshot.versions[field] = row.version
+            result.pointee.rows[field] = []
+        case KIBBLE_MEET_ACTIVITY_ROW:
+            guard let bytes = row.value.data else { return }
+            let data = Data(bytes: bytes, count: row.value.len)
+            switch field {
+            case 1: result.pointee.snapshot.space = data
+            case 8: result.pointee.snapshot.breakout = data
+            default: result.pointee.rows[field, default: []].append(data)
             }
-            guard Set(rooms.compactMap { text(1, $0) }).count == rooms.count else {
-                throw MeetCallWire.WireError.malformedResponse
+            if let name = MeetDataBridge.text(row.global_name) {
+                result.pointee.snapshot.globalResources[field, default: []].insert(name)
             }
-            result.breakout = payload
-        }
-    }
-
-    private static func validateResource(_ value: Data, field: Int, space: String) throws {
-        try MeetProto.validate(value)
-        let name = try MeetProto.text(1, value)
-        guard !name.isEmpty, !name.contains("\0"),
-              name.utf8.count <= 512 else { throw MeetCallWire.WireError.malformedResponse }
-        if field != 3 {
-            let scoped = field == 8 ? MeetActivityWire.validBreakoutRoom(name, in: space)
-                : name.hasPrefix(space + "/") || isGlobalResource(name, field: field)
-            guard scoped,
-                  !name.contains("..") else { throw MeetCallWire.WireError.malformedResponse }
+        case KIBBLE_MEET_ACTIVITY_UNAVAILABLE:
+            result.pointee.snapshot.unavailableFields.insert(field)
+        default:
+            break
         }
     }
 
     static func isGlobalResource(_ name: String, field: Int) -> Bool {
-        guard name.utf8.count <= 512 else { return false }
-        let parts = name.split(separator: "/", omittingEmptySubsequences: false)
-        switch field {
-        case 4, 6:
-            guard parts.count == 4, parts[0] == (field == 4 ? "pollSeries" : "questionSeries"),
-                  parts[2] == (field == 4 ? "polls" : "questions") else { return false }
-            return validResourceID(parts[1]) && validResourceID(parts[3])
-        case 5, 7:
-            guard parts.count == 2, parts[0] == (field == 5 ? "pollSeries" : "questionSeries")
-            else { return false }
-            return validResourceID(parts[1])
-        default: return false
+        guard let field = UInt64(exactly: field) else { return false }
+        return MeetDataBridge.read(Data(name.utf8)) { kibble_meet_activity_global($0, field) }
+    }
+
+    static func validBreakoutRoom(_ name: String, space: String) -> Bool {
+        MeetDataBridge.read(Data(name.utf8)) { name in
+            MeetDataBridge.read(Data(space.utf8)) { space in kibble_meet_activity_room_name(name, space) }
         }
     }
 
-    private static func validResourceID(_ value: Substring) -> Bool {
-        !value.isEmpty && value.utf8.allSatisfy {
-            (48 ... 57).contains($0) || (65 ... 90).contains($0) || (97 ... 122).contains($0)
-                || $0 == 45 || $0 == 95
-        }
-    }
-
-    static func full(_ field: Int, _ data: Data) throws -> Data? {
-        guard has(field, data) else { return nil }
-        let wrapper = try MeetProto.payload(field, data)
-        let variants = ProtoFieldScan.fields(in: wrapper).fields.filter { [1, 2].contains($0.number) }
-        guard variants.count <= 1 else { throw MeetCallWire.WireError.malformedResponse }
-        guard variants.first?.number == 2 else { return nil }
-        return try MeetProto.payload(2, wrapper)
+    static func fullVersion(_ data: Data) -> UInt64? {
+        MeetDataBridge.read(data) { MeetDataBridge.value(kibble_meet_activity_collection_version($0)) }
     }
 
     public static func has(_ field: Int, _ data: Data) -> Bool {

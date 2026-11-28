@@ -9,14 +9,15 @@ public enum MeetDeviceSessionError: Error, Sendable, Equatable {
 /// confirm its actual peer connection before joining; resolving is insufficient.
 /// No automatic retry of mutations, including an ambiguous ring or leave.
 public actor MeetDeviceSession {
-    private enum Registration { case unattempted, attempted, refused }
+    enum Registration { case unattempted, attempted, refused }
 
-    private let client: MeetCallClient
+    let client: MeetCallClient
     let space: MeetCallWire.Space
-    private let incomingInvitation: MeetIncomingInvitation?
-    private var presentation = false
+    let incomingInvitation: MeetIncomingInvitation?
+    private let isIncoming: Bool
+    private(set) var presentation = false
     private var expectedPrimary: String?
-    private var token = MeetMeetingToken()
+    private(set) var token = MeetMeetingToken()
     var device: MeetDeviceWire.Device?
     private var mediaSession: String?
     var busy = false
@@ -27,7 +28,7 @@ public actor MeetDeviceSession {
     private var didInvite = false
     private var additionalInvites: [String] = []
     private var participantInvitationVersion: UInt64?
-    private var registration = Registration.unattempted
+    var registration = Registration.unattempted
     private var invitationID: String?
     private var cancellationAttempted = false
     private var invitationCompleted = false
@@ -111,6 +112,7 @@ public actor MeetDeviceSession {
         self.client = client
         space = call.space
         incomingInvitation = call.incomingInvitation
+        isIncoming = call.isIncoming
         token.absorb(call.token)
     }
 
@@ -136,6 +138,7 @@ public actor MeetDeviceSession {
 
     private init(client: MeetCallClient, call: MeetResolvedCall, primary: String) {
         self.client = client; space = call.space; incomingInvitation = nil
+        isIncoming = false
         token.absorb(call.token); presentation = true; expectedPrimary = primary
     }
 
@@ -143,12 +146,14 @@ public actor MeetDeviceSession {
         try begin()
         defer { busy = false }
         guard registration == .unattempted else { throw MeetDeviceSessionError.deviceExists }
-        let body = try MeetDeviceWire.create(
-            space: space.name, mediaSession: mediaSession, incomingInvitation: incomingInvitation,
-            supportsWaitingRoom: supportsWaitingRoom && !presentation
-        )
+        guard MeetDeviceWire.validSpace(space.name), MeetDeviceWire.validMediaSession(mediaSession) else {
+            throw MeetCallWire.WireError.invalidIdentifier
+        }
         registration = .attempted
-        let response = try await requestRegistration(body)
+        let response = try await requestRegistration(
+            mediaSession: mediaSession,
+            supportsWaitingRoom: supportsWaitingRoom
+        )
         // Keep the device before checking cancellation, so the adapter can leave
         // after an accepted registration finishes during window closure.
         let registered = try MeetDeviceWire.device(from: response.body, in: space.name)
@@ -169,14 +174,14 @@ public actor MeetDeviceSession {
         defer { busy = false }
         guard let device, let mediaSession else { throw MeetDeviceSessionError.noDevice }
         guard mediaConnected else { throw MeetDeviceSessionError.mediaNotConnected }
-        let response = try await request(
-            "UpdateMeetingDevice", body: MeetDeviceWire.join(
+        let response = try await exchangeDevice(.init(.join, device: device.name)) {
+            try MeetDeviceWire.join(
                 device: device.name,
                 mediaSession: mediaSession,
                 presentation: presentation,
                 joinAlongside: device.transfer == 3
             )
-        )
+        }
         let joined = try MeetDeviceWire.device(from: response.body, in: space.name)
         try acceptAdmissionDevice(joined)
         let etagVersion = response.headers["etag"]?
@@ -199,7 +204,7 @@ public actor MeetDeviceSession {
     public func invite(calleeID: String, requestID: UUID) async throws {
         try begin()
         defer { busy = false }
-        guard !presentation, incomingInvitation == nil, mediaConnected, device?.joinState == 1,
+        guard !presentation, !isIncoming, mediaConnected, device?.joinState == 1,
               !didInvite else {
             throw MeetDeviceSessionError.notJoined
         }
@@ -213,7 +218,7 @@ public actor MeetDeviceSession {
         }
     }
 
-    public func inviteParticipant(calleeID: String) async throws {
+    public func inviteParticipant(calleeID: String, requestID: UUID = UUID()) async throws {
         try begin()
         defer { busy = false }
         guard !presentation, mediaConnected,
@@ -221,7 +226,7 @@ public actor MeetDeviceSession {
         guard additionalInvites.count < 64 else { throw MeetDeviceSessionError.busy }
         let response = try await send(
             "MeetingInviteService/CreateMeetingInvite",
-            body: MeetCallWire.invite(spaceName: space.name, calleeID: calleeID, requestID: UUID())
+            body: MeetCallWire.invite(spaceName: space.name, calleeID: calleeID, requestID: requestID)
         )
         try additionalInvites.append(MeetInvitationWire.invitationID(from: response.body))
     }
@@ -268,9 +273,9 @@ public actor MeetDeviceSession {
         }
         busy = true
         defer { busy = false }
-        let response = try await request(
-            "UpdateMeetingDevice", body: MeetDeviceWire.leave(device: device.name)
-        )
+        let response = try await exchangeDevice(.init(.leave, device: device.name)) {
+            try MeetDeviceWire.leave(device: device.name)
+        }
         let left = try MeetDeviceWire.device(from: response.body, in: space.name)
         guard left.name == device.name, left.joinState == 6 else {
             throw MeetDeviceSessionError.leaveUnconfirmed
@@ -283,9 +288,9 @@ public actor MeetDeviceSession {
         defer { busy = false }
         guard !presentation, mediaConnected, device?.joinState == 1
         else { throw MeetDeviceSessionError.notJoined }
-        let response = try await send(
-            "MeetingSpaceService/EndConference", body: MeetActivityWire.endConferenceBody(space: space.name)
-        )
+        let response = try await exchangeDevice(.init(.endConference)) {
+            try MeetActivityWire.endConferenceBody(space: space.name)
+        }
         guard try MeetProto.decode(response.body).isEmpty
         else { throw MeetCallWire.WireError.malformedResponse }
         settleDevice()
@@ -315,10 +320,6 @@ public actor MeetDeviceSession {
         busy = true
     }
 
-    private func request(_ method: String, body: Data) async throws -> HTTPResponse {
-        try await send("MeetingDeviceService/" + method, body: body, isDevice: true)
-    }
-
     func send(
         _ method: String, body: Data, isDevice: Bool = false, timeout: Duration? = nil
     ) async throws -> HTTPResponse {
@@ -337,7 +338,7 @@ public actor MeetDeviceSession {
         })
     }
 
-    private func absorb(_ headers: HTTPHeaders) {
+    func absorb(_ headers: HTTPHeaders) {
         token.absorb(headers["x-goog-meeting-token"])
         if let value = headers["x-goog-meeting-debugid"], !value.isEmpty,
            value.utf8.count <= 128, value.utf8.allSatisfy({ (33 ... 126).contains($0) }) {
@@ -357,15 +358,6 @@ private extension MeetDeviceSession {
             where refusal.isEndedConference && !presentation && device?.joinState == 1 {
             settleDevice()
             throw MeetDeviceSessionError.conferenceEnded
-        }
-    }
-
-    func requestRegistration(_ body: Data) async throws -> HTTPResponse {
-        do {
-            return try await request("CreateMeetingDevice", body: body)
-        } catch let MeetCallClientError.httpStatus(403, refusal) where refusal.isUnsupportedCaptureLock {
-            registration = .refused
-            throw MeetDeviceSessionError.captureLockUnsupported
         }
     }
 }

@@ -25,7 +25,7 @@ struct AccountStateTests {
         let consumer = Task { for try await _ in firstStream {} }
         consumer.cancel()
         _ = await consumer.result
-        try await authEventually { await harness.service.accountSubscribers.count == 1 }
+        try await authEventually { await harness.service.accountWatchCount == 1 }
         #expect(await harness.service.activeRuntimeCount == 1)
         let thirdStream = try await harness.service.accountStates(bytes, context: harness.context)
         var secondIterator = secondStream.makeAsyncIterator()

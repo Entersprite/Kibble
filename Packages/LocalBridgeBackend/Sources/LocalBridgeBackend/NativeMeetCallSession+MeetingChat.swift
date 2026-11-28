@@ -111,9 +111,10 @@ extension NativeMeetCallSession {
     }
 
     func reconcileWaitingRoomChatGrant(_ access: MeetActivityCollections.HostAccess?) {
-        guard let access, hostControls.waitingRoomChatGrant.map({
-            access.version > $0.version || (access.version == $0.version && !access.canMessageWaitingRoom)
-        }) ?? true else { return }
+        guard let access, MeetHostPolicy.acceptsGrant(
+            previous: hostControls.waitingRoomChatGrant?.version,
+            version: access.version, enabled: access.canMessageWaitingRoom
+        ) else { return }
         hostControls.waitingRoomChatGrant = (access.version, access.canMessageWaitingRoom)
     }
 

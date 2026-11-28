@@ -3,26 +3,13 @@ import Foundation
 import GChatBridgeCore
 
 extension NativeMeetCallSession {
-    enum AdmissionAccess {
-        case organizer, cohost
-
-        var actions: [String] {
-            self == .organizer ? ["respondToAdmission", "respondToAdmissions"] : ["respondToAdmission"]
-        }
-
-        func canAdmit(_ state: UInt64) -> Bool {
-            state == 3 || (self == .organizer && state == 13)
-        }
-    }
+    typealias AdmissionAccess = MeetHostPolicy.Admission
 
     var admissionAccess: AdmissionAccess? {
-        switch hostControls.access?.role {
-        case .host: .organizer
-        case .cohost
-            where !unavailableActivityFields.contains(1) && hostControls.settings?.managementEnabled == true:
-            .cohost
-        default: nil
-        }
+        MeetHostPolicy.admission(
+            role: hostControls.access?.role, available: !unavailableActivityFields.contains(1),
+            management: hostControls.settings?.managementEnabled == true
+        )
     }
 
     func hasFreshAdmissionAccess(

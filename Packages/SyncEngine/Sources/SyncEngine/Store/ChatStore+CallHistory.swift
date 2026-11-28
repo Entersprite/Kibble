@@ -28,11 +28,24 @@ public extension ChatStore {
             WHERE \(conditions.joined(separator: " AND "))
             ORDER BY createdAt DESC, id DESC LIMIT ?
             """, arguments: arguments)
-            let messages = try rows.prefix(query.limit).map { try $0.message }
-            let next = rows.count > query.limit ? try messages.last.map {
-                try CallHistoryPosition(message: $0, query: query).encoded()
-            } : nil
-            return CallHistoryPage(messages: messages, nextCursor: next)
+            return try Self.callHistoryPage(rows, for: query)
         }
+    }
+
+    static func decodeProjectedCallHistory(
+        _ statement: Statement, arguments: StatementArguments, query: CallHistoryQuery
+    ) throws -> CallHistoryPage {
+        let rows = try MessageRow.fetchAll(statement, arguments: arguments)
+        return try callHistoryPage(rows, for: query)
+    }
+
+    private static func callHistoryPage(
+        _ rows: [MessageRow], for query: CallHistoryQuery
+    ) throws -> CallHistoryPage {
+        let messages = try rows.prefix(query.limit).map { try $0.message }
+        let next = rows.count > query.limit ? try messages.last.map {
+            try CallHistoryPosition(message: $0, query: query).encoded()
+        } : nil
+        return CallHistoryPage(messages: messages, nextCursor: next)
     }
 }

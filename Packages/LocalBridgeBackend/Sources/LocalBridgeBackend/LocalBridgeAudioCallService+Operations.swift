@@ -6,23 +6,37 @@ public extension LocalBridgeAudioCallService {
         guard !hasCall, operation == nil, !isStopping,
               let person = people.values.first(where: { Self.recipient($0) == recipient })
         else { throw ChatError.unsupported(capability: "canMakeAudioCalls") }
+        try await runDirectCall(to: recipient, callID: callID, beforeRing: {}, prepare: {
+            try await self.trial.prepare(person: person.id)
+        })
+    }
+
+    internal func runDirectCall(
+        to recipient: AudioCallRecipient, callID: UUID, direction: AudioCallDirection = .outgoing,
+        beforeRing: (@MainActor () async throws -> Void)? = nil,
+        prepare: @escaping @MainActor () async throws -> PreparedMeetDMCall
+    ) async throws {
         callScope = UUID()
         muteSequence = 0
         incomingHandle = nil
         let current = AudioCallSnapshot(
-            id: callID, recipient: recipient, direction: .outgoing, phase: .connecting
+            id: callID, recipient: recipient, direction: direction, phase: .connecting
         )
         conversationSnapshot = nil
         snapshot = current
         continuation.yield(.snapshot(current))
         let scope = callScope
         try await runOperation(id: callID, scope: scope) {
-            let prepared = try await self.trial.prepare(person: person.id)
+            let prepared = try await prepare()
             try self.checkCall(callID, scope: scope)
             try await self.connect(prepared.id, id: callID, scope: scope)
             try self.checkCall(callID, scope: scope)
-            try await self.trial.ring(preparedID: prepared.id)
-            try self.checkCall(callID, scope: scope)
+            if let beforeRing {
+                try await beforeRing()
+                try self.checkCall(callID, scope: scope)
+                try await self.trial.ring(preparedID: prepared.id)
+                try self.checkCall(callID, scope: scope)
+            }
         }
     }
 

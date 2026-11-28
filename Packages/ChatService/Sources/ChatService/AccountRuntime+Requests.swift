@@ -3,15 +3,13 @@ import ChatKit
 import Foundation
 
 extension AccountRuntime {
-    func checkEpoch(_ epoch: UUID) throws {
-        guard !quarantinedForSubscription else { throw ServiceFailure.accountCleanupPending }
-        guard !stopped, currentEpoch == epoch else { throw ServiceFailure.accountDisabled }
+    func checkEpoch(_ epoch: RuntimeEpoch) throws {
+        try requireRuntimeAccess(epoch)
         try Task.checkCancellation()
     }
 
     func handle(_ request: ServiceRequest, context: ServiceSessionContext? = nil) async throws -> JSONValue {
-        guard !quarantinedForSubscription else { throw ServiceFailure.accountCleanupPending }
-        guard !stopped else { throw ServiceFailure.accountDisabled }
+        try requireRuntimeAccess()
         guard requests.count + binaryRequests.count < 32 else { throw ServiceFailure.overloaded }
         let id = UUID()
         let epoch = currentEpoch
@@ -38,7 +36,7 @@ extension AccountRuntime {
     }
 
     private func dispatch(
-        _ request: ServiceRequest, context: ServiceSessionContext?, epoch: UUID
+        _ request: ServiceRequest, context: ServiceSessionContext?, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         try Task.checkCancellation()
         if let deadline = request.header.deadline,

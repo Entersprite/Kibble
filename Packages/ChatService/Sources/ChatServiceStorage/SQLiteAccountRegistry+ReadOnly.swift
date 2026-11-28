@@ -10,9 +10,6 @@ public extension SQLiteAccountRegistry {
         configuration.readonly = true
         configuration.busyMode = .timeout(5)
         let reader = try DatabaseQueue(path: path, configuration: configuration)
-        return try reader.read { db in
-            try Data.fetchAll(db, sql: "SELECT record FROM connectedAccount ORDER BY id")
-                .map { try ServiceCodec.decode(AccountRecord.self, from: $0) }
-        }
+        return try reader.read { db in try DurableRegistryCore.accounts(in: db) }
     }
 }

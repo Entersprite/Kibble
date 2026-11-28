@@ -4,7 +4,7 @@ import Foundation
 
 extension AccountRuntime {
     func fetchDownload(
-        _ id: ServiceTransferID, provider: any BoundedMediaBackend, destination: URL?, epoch: UUID
+        _ id: ServiceTransferID, provider: any BoundedMediaBackend, destination: URL?, epoch: RuntimeEpoch
     ) async {
         do {
             try await withProviderWork(epoch: epoch) {
@@ -23,7 +23,7 @@ extension AccountRuntime {
     }
 
     private func fetchAdmittedDownload(
-        _ id: ServiceTransferID, provider: any BoundedMediaBackend, destination: URL?, epoch: UUID
+        _ id: ServiceTransferID, provider: any BoundedMediaBackend, destination: URL?, epoch: RuntimeEpoch
     ) async {
         do {
             guard let initial = downloads[id] else { return }

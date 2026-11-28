@@ -30,9 +30,9 @@ public actor ChatService: ServiceEventEndpoint, ServiceAccountStateEndpoint {
     private let ownership: (any ServiceOwnership)?
     private var lease: (any ServiceOwnershipLease)?
     private var drained: [CheckedContinuation<Void, Never>] = []
-    var accountSubscribers: [UUID: AccountStateSubscriber] = [:]
+    let accountWatchers: AccountWatchers
+    var accountWatchCount: Int { accountWatchers.count }
     var runtimeStatuses: [ConnectedAccountID: RuntimeStatusEntry] = [:]
-    let maximumAccountSubscriptions: Int
     private var restored = false
     var restoredForSubscriptions: Bool {
         restored
@@ -66,7 +66,7 @@ public actor ChatService: ServiceEventEndpoint, ServiceAccountStateEndpoint {
         )
         providerStarts = AccountWorkAdmission(limit: maximumConcurrentProviderStarts)
         providerStops = AccountWorkAdmission(limit: maximumConcurrentProviderStops)
-        self.maximumAccountSubscriptions = max(0, maximumAccountSubscriptions)
+        accountWatchers = AccountWatchers(limit: maximumAccountSubscriptions)
         self.instanceID = instanceID
         self.registry = registry
         self.storage = storage
@@ -99,8 +99,7 @@ public actor ChatService: ServiceEventEndpoint, ServiceAccountStateEndpoint {
         records = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
         assignMissingPositions()
         restored = true
-        for record in accounts
-            where record.isEnabled && !record.isRemoving && record.authenticationState == nil {
+        for record in accounts where AccountRecovery.restore(record) == .start {
             guard !shuttingDown else { return }
             // A damaged account cache must not prevent healthy accounts from
             // starting. Its next explicit enable request can retry the open.
@@ -110,7 +109,7 @@ public actor ChatService: ServiceEventEndpoint, ServiceAccountStateEndpoint {
             }
         }
         guard !shuttingDown else { return }
-        for record in accounts where record.isRemoving {
+        for record in accounts where AccountRecovery.restore(record) == .remove {
             maintenance[record.id] = Task { await resumeRemoval(record) }
         }
         restoreAuthenticationRecovery()
@@ -124,20 +123,19 @@ public actor ChatService: ServiceEventEndpoint, ServiceAccountStateEndpoint {
 
     public func handle(_ bytes: Data, context: ServiceSessionContext) async throws -> Data {
         guard bytes.count <= 4 * 1024 * 1024 else { throw ServiceFailure.frameTooLarge }
-        let request = try ServiceCodec.decode(ServiceRequest.self, from: bytes)
+        let request = try ServiceRequestDecoding.decode(bytes)
         let result: ServiceResult
         do {
-            _ = try ServiceAPIVersion.current.negotiated(with: request.header.version)
-            guard restored, !shuttingDown else { throw ServiceFailure.overloaded }
-            if let deadline = request.header.deadline,
-               deadline <= Date() {
-                throw ServiceFailure.deadlineExceeded
-            }
+            try ServiceAdmission.checkVersion(request.header.version)
+            try ServiceAdmission.checkAvailability(
+                ready: restored && !shuttingDown,
+                deadline: request.header.deadline
+            )
             result = try await .success(route(request, context: context))
         } catch {
             result = .failure(serviceFailure(error))
         }
-        return try ServiceCodec.encode(ServiceResponse(replyingTo: request, result: result))
+        return try ServiceReplyEncoding.encode(replyingTo: request, result: result)
     }
 
     public func events(
@@ -145,88 +143,77 @@ public actor ChatService: ServiceEventEndpoint, ServiceAccountStateEndpoint {
         context: ServiceSessionContext
     ) async throws -> AsyncThrowingStream<Data, any Error> {
         guard bytes.count <= 4 * 1024 * 1024 else { throw ServiceFailure.frameTooLarge }
-        let request = try ServiceCodec.decode(ServiceRequest.self, from: bytes)
-        _ = try ServiceAPIVersion.current.negotiated(with: request.header.version)
-        if let deadline = request.header.deadline,
-           deadline <= Date() {
-            throw ServiceFailure.deadlineExceeded
-        }
+        let request = try ServiceRequestDecoding.decode(bytes)
+        try ServiceAdmission.checkVersion(request.header.version)
+        try ServiceAdmission.checkAvailability(ready: true, deadline: request.header.deadline)
         let payload = try request.decodePayload(ReadEvents.self)
-        guard restored, !shuttingDown,
-              let id = request.header.accountID, context.allowsAccount(id),
-              let record = records[id], record.principalID == context.principalID,
-              !record.isRemoving else { throw ServiceFailure.notAuthorized }
-        guard request.header.accountRevision == record.currentRevision
-        else { throw ServiceFailure.staleAccount }
-        guard record.isEnabled, !changing.contains(id) else {
-            throw ServiceFailure.accountDisabled
-        }
-        guard let runtime = runtimes[id] else { throw ServiceFailure.overloaded }
+        let record = request.header.accountID.flatMap { records[$0] }
+        try ServiceAdmission.stream(
+            ready: restored && !shuttingDown,
+            facts: admissionFacts(for: request.header, record: record, context: context)
+        )
+        guard let record, let runtime = runtimes[record.id] else { throw ServiceFailure.internalFailure }
         return try await runtime.subscribe(
             after: payload.cursor, attachment: payload.clientAttachmentID, context: context
         )
     }
 
     private func route(_ request: ServiceRequest, context: ServiceSessionContext) async throws -> JSONValue {
-        if [GetServiceInfo.operation, GetDefaultPolicy.operation, SetDefaultPolicy.operation]
-            .contains(request.operation) {
+        let record = request.header.accountID.flatMap { records[$0] }
+        let route = try ServiceAdmission.control(
+            request.operation,
+            facts: admissionFacts(for: request.header, record: record, context: context)
+        )
+        switch route {
+        case .metadata:
             return try await metadata(request, context: context)
-        }
-        if request.operation == ListAccounts.operation {
+        case .listAccounts:
             _ = try request.decodePayload(ListAccounts.self)
             return try await listAccounts(context)
-        }
-        if request.operation == ReorderAccounts.operation {
+        case .reorderAccounts:
             let payload = try request.decodePayload(ReorderAccounts.self)
             return try ServiceCodec.value(reorderAccounts(payload.accounts, context: context))
-        }
-        if request.operation == ListAccountLinks.operation {
+        case .listAccountLinks:
             _ = try request.decodePayload(ListAccountLinks.self)
             guard context.canLinkAccounts else { throw ServiceFailure.notAuthorized }
             return try ServiceCodec.value(pendingLinks(context))
-        }
-        if Self.linkOperations.contains(request.operation) {
+        case .accountLink:
             return try await routeLink(request, context: context)
+        case let .account(operation):
+            guard let record else { throw ServiceFailure.internalFailure }
+            return try await routeAccount(
+                operation, request: request, record: record, runtime: runtimes[record.id], context: context
+            )
         }
-        guard let id = request.header.accountID else { throw ServiceFailure.accountRequired }
-        guard context.allowsAccount(id), let record = records[id],
-              record.principalID == context.principalID else { throw ServiceFailure.notAuthorized }
-        guard request.header.accountRevision == record.currentRevision
-        else { throw ServiceFailure.staleAccount }
-        if record.isRemoving, request.operation != RemoveAccount.operation {
-            throw ServiceFailure.accountDisabled
-        }
-        return try await routeAccount(request, record: record, context: context)
     }
 
     private func routeAccount(
-        _ request: ServiceRequest, record: AccountRecord, context: ServiceSessionContext
+        _ operation: ServiceAdmission.AccountRoute, request: ServiceRequest, record: AccountRecord,
+        runtime: AccountRuntime?, context: ServiceSessionContext
     ) async throws -> JSONValue {
-        let id = record.id
-        switch request.operation {
-        case RetryAccountRecovery.operation:
+        switch operation {
+        case .retryRecovery:
             _ = try request.decodePayload(RetryAccountRecovery.self)
             return try await ServiceCodec.value(retryAuthenticationRecovery(record))
-        case SetAccountEnabled.operation:
+        case .setEnabled:
             let payload = try request.decodePayload(SetAccountEnabled.self)
             return try await ServiceCodec.value(setEnabled(payload.enabled, record: record))
-        case RemoveAccount.operation:
+        case .remove:
             let payload = try request.decodePayload(RemoveAccount.self)
             try await remove(record, forgettingSettings: payload.forgetsSettings)
             return try ServiceCodec.value(ServiceUnit())
-        case SignOutAccount.operation:
+        case .signOut:
             _ = try request.decodePayload(SignOutAccount.self)
             return try await ServiceCodec.value(signOut(record))
-        case GetAccountPolicy.operation, SetAccountPolicy.operation:
-            guard !changing.contains(id) else { throw ServiceFailure.overloaded }
+        case .policy:
             return try await accountPolicy(request, record: record)
-        case GetOperation.operation:
-            try checkAuthentication(record)
-            return try await accountOperationStatus(request, record: record)
-        default:
-            try checkAuthentication(record)
-            guard record.isEnabled, !changing.contains(id) else { throw ServiceFailure.accountDisabled }
-            guard let runtime = runtimes[id] else { throw ServiceFailure.overloaded }
+        case .getOperation:
+            if let runtime {
+                return try await runtime.handle(request)
+            }
+            return try readDisabledAccount(request, account: record.id)
+        case .runtime:
+            guard let runtime else { throw ServiceFailure.internalFailure }
             return try await runtime.handle(request, context: context)
         }
     }
@@ -262,10 +249,7 @@ public actor ChatService: ServiceEventEndpoint, ServiceAccountStateEndpoint {
             return
         }
         shuttingDown = true
-        for subscriber in accountSubscribers.values {
-            subscriber.continuation.finish()
-        }
-        accountSubscribers.removeAll()
+        accountWatchers.finishAll()
         let linking = Array(linkTasks.values)
         for task in linking {
             task.cancel()
@@ -311,28 +295,7 @@ extension ChatService {
         if forgettingSettings {
             removing.forgetsSettings = true
         }
-        try registry.save(removing)
-        records[record.id] = removing
-        accountStateChanged()
-        if let runtime = runtimes[record.id] {
-            await runtime.stop()
-            runtimes[record.id] = nil
-        }
-        try await finishLinksForRemoval(removing)
-        try await providers.forgetCredentials(for: removing)
-        try transferFiles?.erase(record.id)
-        try storage.erase(record.id)
-        // Before the record goes, so a failed forget leaves the removal to retry.
-        if removing.forgetsSettings == true {
-            guard let forgetting = policies as? any AccountPolicyForgetting
-            else { throw ServiceFailure.unsupportedOperation }
-            try forgetting.forgetPolicy(for: removing)
-        }
-        try registry.remove(record.id)
-        records[record.id] = nil
-        policyRevisions[record.id] = nil
-        runtimeStatuses[record.id] = nil
-        accountStateChanged()
+        try await runCleanup(.removal(forgetSettings: removing.forgetsSettings == true), record: removing)
     }
 
     func finishChange(_ id: ConnectedAccountID) {

@@ -2,21 +2,22 @@ import ChatKit
 import GChatBridgeCore
 
 extension NativeMeetCallSession {
-    func reconcileContinuousChat(_ snapshot: MeetActivityCollections.Snapshot) {
+    func reconcileContinuousChat(_ snapshot: MeetActivityCollections.Snapshot, group: String?) {
         if let access = snapshot.hostAccess,
-           hostControls.continuousChatAccess.map({
-               access.version > $0.version || (access.version == $0.version && !access.canUseContinuousChat)
-           }) ?? true {
+           MeetHostPolicy.acceptsGrant(
+               previous: hostControls.continuousChatAccess?.version,
+               version: access.version, enabled: access.canUseContinuousChat
+           ) {
             hostControls.continuousChatAccess = (access.version, access.canUseContinuousChat)
         }
-        if let version = snapshot.versions[1], let space = snapshot.space {
-            let group = MeetActivityWire.continuousChatGroup(in: space)
-                .flatMap(Self.continuousChatConversation)
-            if activityVersions[1].map({ version > $0 }) ?? true {
-                hostControls.continuousChatGroup = group
-            } else if version == activityVersions[1], group != hostControls.continuousChatGroup {
-                hostControls.continuousChatGroup = nil
-            }
+        guard let version = snapshot.versions[1], snapshot.space != nil else { return }
+        let group = group.flatMap(Self.continuousChatConversation)
+        switch MeetHostPolicy.route(
+            previous: activityVersions[1], version: version, same: group == hostControls.continuousChatGroup
+        ) {
+        case .replace: hostControls.continuousChatGroup = group
+        case .clear: hostControls.continuousChatGroup = nil
+        case .keep: break
         }
     }
 

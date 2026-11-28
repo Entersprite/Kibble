@@ -171,7 +171,7 @@ struct CallControlTests {
         )
         try await callEventually { try await harness.read(second, device: "two").call?.phase == .connected }
         let firstRuntime = try #require(await harness.service.runtimes[first.id])
-        #expect(await firstRuntime.subscribers.isEmpty)
+        #expect(await !firstRuntime.hasSubscribers)
         _ = try await client.setEnabled(false, account: first.id)
         let source = try #require(await harness.providers.source(first.id, device: .init("one")))
         #expect(source.currentCall == nil)

@@ -8,85 +8,49 @@ extension NativeMeetCallSession {
             && assignedActivityChannels?.contains(.messages) == true
     }
 
-    private static let initialActivityActions = [
-        "refresh",
-        "react",
-        "chat",
-        "captions",
-        "recording",
-        "transcription",
-        "notes",
-        "attendance",
-        "createPoll",
-        "votePoll",
-        "closePoll",
-        "sharePollResults",
-        "askQuestion",
-        "voteQuestion",
-        "answerQuestion",
-        "createRooms",
-        "createAndOpenRooms",
-        "openRooms",
-        "closeRooms",
-        "assignRoom"
-    ]
-
-    static let activitiesBeforeFirstSnapshot = initialActivityActions.filter {
-        !["captions", "sharePollResults", "createRooms", "closeRooms", "assignRoom"].contains($0)
-    }
+    static let activitiesBeforeFirstSnapshot = MeetHostPolicy.beforeSnapshot()
 
     func updateActivityAvailability() {
-        var actions = Set(Self.initialActivityActions + availableHostActions())
-        if activities.automaticHandLowering != nil {
-            actions.insert("keepHandRaised")
-        }
-        let dependencies: [Int: Set<String>] = [
-            1: ["react", "chat", "recording", "transcription", "notes", "attendance"],
-            4: ["votePoll", "closePoll", "sharePollResults"],
-            5: ["createPoll", "votePoll", "closePoll", "sharePollResults"],
-            6: ["voteQuestion", "answerQuestion"],
-            7: ["askQuestion", "voteQuestion", "answerQuestion"],
-            8: ["createRooms", "createAndOpenRooms", "openRooms", "closeRooms", "assignRoom"],
-            9: ["assignRoom"]
-        ]
-        for field in unavailableActivityFields {
-            actions.subtract(dependencies[field] ?? [])
-        }
-        if !canSendMeetingChat || assignedActivityChannels?.contains(.messages) == false {
-            actions.remove("chat")
-        }
-        if assignedActivityChannels?.contains(.messages) == true, !unavailableActivityFields.contains(3) {
-            actions.insert("setMeetingMessagePin")
-        }
-        if canMessageWaitingRoom {
-            actions.insert("chatWaitingRoom")
-        } else {
+        let settings = hostControls.settings
+        let access = settings?.meetingAccess
+        var input = MeetHostPolicy.ActionInput()
+        input.role = hostControls.access?.role
+        input.denied = deniedActivities
+        input.unavailable = unavailableActivityFields
+        input.activePreset = access.flatMap { MeetActivityWire.AccessPreset(rawValue: $0.preset) }
+        input.availablePresets = access?.availablePresets
+            .compactMap(MeetActivityWire.AccessPreset.init(rawValue:)) ?? []
+        input.hasHostSettings = settings != nil
+        input.management = settings?.managementEnabled == true
+        input.canRemove = hostControls.removalGrant?.enabled == true
+        input.canPinEveryone = hostControls.sharedPinGrant?.enabled == true
+        input.waitingRoom = settings?.waitingRoomEnabled == true
+        input.joiningKnown = settings?.joiningBeforeHostAllowed != nil
+        input.joinRequestsKnown = access?.joinRequestsAllowed != nil
+        input.chatKnown = settings?.chatMessagesAllowed != nil
+        input.screenKnown = settings?.screenSharingAllowed != nil
+        input.microphoneKnown = settings?.microphoneAllowed != nil
+        input.cameraKnown = settings?.cameraAllowed != nil
+        input.keepHand = activities.automaticHandLowering != nil
+        input.channelsKnown = assignedActivityChannels != nil
+        input.messages = assignedActivityChannels?.contains(.messages) == true
+        input.reactions = assignedActivityChannels?.contains(.reactions) == true
+        input.captions = assignedActivityChannels?.contains(.captions) == true
+        input.chatAllowed = canSendMeetingChat
+        input.waitingChatAllowed = canMessageWaitingRoom
+        input.reactionsLocked = hostControls.reactionsLocked
+        input.pollsAccepting = pollSeries != nil && pollsAccepting
+        input.questionsAccepting = questionSeries != nil && questionsAccepting
+        input.roomsOpen = activities.rooms.contains(where: \.isOpen)
+        input.roomsClosing = activities.breakoutClosing == true
+        let result = MeetHostPolicy.actions(input)
+        activities.hostSettings = result.publishesSettings ? settings : nil
+        activities.sharedPinLimit = input.canPinEveryone ? Self.sharedPinLimit : nil
+        if !input.waitingChatAllowed {
             clearWaitingRoomMessages()
         }
-        if hostControls.reactionsLocked || assignedActivityChannels?.contains(.reactions) == false {
-            actions.remove("react")
-        }
-        if assignedActivityChannels?.contains(.captions) != true {
-            actions.remove("captions")
-        }
-        if pollSeries == nil || !pollsAccepting {
-            actions.remove("createPoll")
-        }
-        if questionSeries == nil || !questionsAccepting {
-            actions.remove("askQuestion")
-        }
-        actions.subtract(unavailableRoomActions)
-        actions.subtract(deniedActivities)
-        activities.availableActions = actions.sorted()
+        activities.availableActions = result.names
         updateContinuousChatRoute()
-    }
-
-    private var unavailableRoomActions: Set<String> {
-        if activities.breakoutClosing == true {
-            return ["createRooms", "createAndOpenRooms", "openRooms", "closeRooms", "assignRoom"]
-        }
-        return activities.rooms.contains(where: \.isOpen)
-            ? ["createAndOpenRooms", "openRooms"] : ["createRooms", "closeRooms"]
     }
 
     func updateActivityCollectionFailures(_ unavailable: Set<Int>, confirmed: Set<Int>) {

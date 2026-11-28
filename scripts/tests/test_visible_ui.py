@@ -132,6 +132,9 @@ class VisibleUITests(unittest.TestCase):
             runner = scripts / "test.sh"
             runner.write_text(prefix + '\nexit "${QUIET_RESULT:-0}"\n')
             runner.chmod(0o755)
+            rust = scripts / "build-rust-core.sh"
+            rust.write_text("#!/usr/bin/env bash\nexit 0\n")
+            rust.chmod(0o755)
             (scripts / "visible-ui-tests.py").write_text(
                 'import os\nprint("VISIBLE-PASS")\nraise SystemExit(int(os.environ["UI_RESULT"]))\n'
             )

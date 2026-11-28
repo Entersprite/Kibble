@@ -92,7 +92,8 @@ extension AccountRuntime {
     }
 
     func dispatchCalls(
-        _ request: ServiceRequest, context: ServiceSessionContext, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, context: ServiceSessionContext, backend: any ChatBackend,
+        epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         try checkEpoch(epoch)
         guard let calls = calls[context.deviceID] else { throw ServiceFailure.unsupportedOperation }
@@ -147,7 +148,7 @@ extension AccountRuntime {
     private func dispatchMeetingLinks(
         _ request: ServiceRequest,
         calls: ServiceCallRuntime,
-        epoch: UUID
+        epoch: RuntimeEpoch
     ) async throws
         -> JSONValue {
         let result: JSONValue
@@ -167,7 +168,7 @@ extension AccountRuntime {
 
     private func dispatchCallControl(
         _ request: ServiceRequest, calls: ServiceCallRuntime, context: ServiceSessionContext,
-        backend: any ChatBackend, epoch: UUID
+        backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> ServiceCallState {
         let control = try request.decodePayload(ControlCall.self)
         try await calls.validateSource(control)
@@ -183,7 +184,7 @@ extension AccountRuntime {
 
     private func dispatchConversationCallControl(
         _ request: ServiceRequest, calls: ServiceCallRuntime, context: ServiceSessionContext,
-        backend: any ChatBackend, epoch: UUID
+        backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> ServiceCallState {
         let control = try request.decodePayload(ControlConversationCall.self)
         try await calls.validateConversationSource(control)
@@ -210,7 +211,7 @@ extension AccountRuntime {
     }
 
     private func validateCallRecipient(
-        _ recipient: AudioCallRecipient?, backend: any ChatBackend, epoch: UUID
+        _ recipient: AudioCallRecipient?, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws {
         guard let recipient, let conversation = try storage.conversation(recipient.conversationID),
               conversation.kind == .directMessage, recipient.memberID != record.selfID else {

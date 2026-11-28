@@ -4,7 +4,7 @@ import Foundation
 
 extension AccountRuntime {
     func dispatchCollections(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         switch request.operation {
         case SetMessagePinned.operation:
@@ -31,7 +31,7 @@ extension AccountRuntime {
     }
 
     private func readStars(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         guard capabilities.canStarMessages else { throw ServiceFailure.unsupportedOperation }
         let payload = try request.decodePayload(GetStarredMessages.self)
@@ -59,7 +59,7 @@ extension AccountRuntime {
     }
 
     private func mutateStar(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         guard capabilities.canStarMessages else { throw ServiceFailure.unsupportedOperation }
         let payload = try request.decodePayload(SetMessageStarred.self)

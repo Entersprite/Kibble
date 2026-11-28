@@ -4,7 +4,7 @@ import Foundation
 
 extension AccountRuntime {
     func readSyncedDrafts(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         guard capabilities.canReadSyncedDrafts else { throw ServiceFailure.unsupportedOperation }
         let payload = try request.decodePayload(GetSyncedDrafts.self)
@@ -25,7 +25,7 @@ extension AccountRuntime {
     }
 
     func writeSyncedDraft(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         guard capabilities.canWriteSyncedDrafts else { throw ServiceFailure.unsupportedOperation }
         let payload = try request.decodePayload(WriteSyncedDraft.self)

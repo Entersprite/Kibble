@@ -1,13 +1,22 @@
 // swift-tools-version: 6.2
 import PackageDescription
 
+#if os(macOS)
+    let rustCore: Target = .binaryTarget(
+        name: "KibbleCoreFFI",
+        path: "Artifacts/KibbleCoreFFI.xcframework"
+    )
+#else
+    let rustCore: Target = .systemLibrary(name: "KibbleCoreFFI", pkgConfig: "kibble-core-ffi")
+#endif
+
 /// The reverse-engineered protocol, and the one package that must compile on
 /// Linux so a future bridge server links it verbatim instead of a second
 /// implementation being maintained.
 ///
 /// GChatBridgeCore itself touches no network: HTTP goes through the
 /// HTTPTransport protocol, so framing, the long-poll state machine and catch-up
-/// are pure Swift. URLSessionTransport is the ONLY target that imports
+/// are pure. URLSessionTransport is the only target that imports
 /// networking, which bounds the Linux port to one file by construction.
 /// scripts/test.sh enforces both halves of that claim.
 let package = Package(
@@ -24,9 +33,10 @@ let package = Package(
     targets: [
         .target(
             name: "GChatBridgeCore",
-            dependencies: [.product(name: "SwiftProtobuf", package: "swift-protobuf")],
+            dependencies: ["KibbleCoreFFI", .product(name: "SwiftProtobuf", package: "swift-protobuf")],
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
+        rustCore,
         .target(
             name: "URLSessionTransport",
             dependencies: ["GChatBridgeCore"],

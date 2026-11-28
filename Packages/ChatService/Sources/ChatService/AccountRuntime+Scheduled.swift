@@ -4,7 +4,7 @@ import Foundation
 
 extension AccountRuntime {
     func dispatchScheduledMessages(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         guard capabilities.canScheduleMessages else { throw ServiceFailure.unsupportedOperation }
         let value: JSONValue
@@ -35,7 +35,7 @@ extension AccountRuntime {
     }
 
     private func cancelScheduledMessage(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         let payload = try request.decodePayload(CancelScheduledMessage.self)
         guard payload.address.isValid else { throw ServiceFailure.invalidRequest }
@@ -46,7 +46,7 @@ extension AccountRuntime {
     }
 
     private func sendScheduledMessageNow(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         guard capabilities.canSendScheduledMessagesNow else { throw ServiceFailure.unsupportedOperation }
         let payload = try request.decodePayload(SendScheduledMessageNow.self)
@@ -58,7 +58,7 @@ extension AccountRuntime {
     }
 
     private func readScheduledMessages(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         let payload = try request.decodePayload(GetScheduledMessages.self)
         guard Self.validScheduledCursor(payload.cursor) else { throw ServiceFailure.invalidRequest }
@@ -75,7 +75,7 @@ extension AccountRuntime {
     }
 
     private func scheduleMessage(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         let payload = try request.decodePayload(ScheduleMessage.self)
         guard !payload.conversation.rawValue.isEmpty, payload.thread?.rawValue.isEmpty != true else {
@@ -124,7 +124,7 @@ extension AccountRuntime {
     }
 
     private func editScheduledMessage(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         let payload = try request.decodePayload(EditScheduledMessage.self)
         guard payload.address.isValid else { throw ServiceFailure.invalidRequest }

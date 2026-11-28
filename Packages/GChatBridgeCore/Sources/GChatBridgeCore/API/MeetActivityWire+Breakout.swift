@@ -4,7 +4,7 @@ public extension MeetActivityWire {
     static func initializeRooms(space: String) throws -> Request {
         guard MeetDeviceWire.validSpace(space) else { throw MeetCallWire.WireError.invalidIdentifier }
         return Request(
-            method: "MeetingBreakoutStateService/InitializeBreakoutState",
+            activity: .initializeRooms,
             body: MeetProto.string(1, space)
         )
     }
@@ -19,7 +19,8 @@ public extension MeetActivityWire {
         names: [String],
         sequence: UInt64
     ) throws -> Request {
-        guard MeetDeviceWire.validSpace(space), names.count <= 100 else {
+        guard MeetDeviceWire.validSpace(space), names.count <= 100,
+              sequence <= UInt64.max - UInt64(max(0, names.count - 1)) else {
             throw MeetCallWire.WireError.invalidIdentifier
         }
         let status: BreakoutStatus = open ? .open : .closed
@@ -34,7 +35,7 @@ public extension MeetActivityWire {
                 )
             }
         }
-        return Request(method: "MeetingBreakoutStateService/ConfigureBreakoutSessions", body: body)
+        return Request(activity: .configureRooms(open: open, names: names, sequence: sequence), body: body)
     }
 
     static func assignRoom(
@@ -58,14 +59,13 @@ public extension MeetActivityWire {
             }
             body += MeetProto.bytes(5, update)
         }
-        return Request(method: "MeetingBreakoutStateService/ConfigureBreakoutSessions", body: body)
+        return Request(
+            activity: .assignRoom(room: room, people: people, unassigning: unassigning),
+            body: body
+        )
     }
 
     internal static func validBreakoutRoom(_ name: String, in space: String) -> Bool {
-        // A current Meet room uses a bare UUID inside the meeting-scoped collection.
-        if name.utf8.count == 36, UUID(uuidString: name) != nil {
-            return true
-        }
-        return name.hasPrefix(space + "/") && (try? resource(name)) != nil
+        MeetActivityCollections.validBreakoutRoom(name, space: space)
     }
 }

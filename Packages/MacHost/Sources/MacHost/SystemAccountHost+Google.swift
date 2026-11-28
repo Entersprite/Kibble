@@ -31,7 +31,7 @@ extension SystemAccountHost {
     }
 
     func beginSignIn(replacing account: ConnectedAccountID? = nil) async {
-        guard !isDeletingUserData, usesGoogleAccounts, let workspace, let service, let custody,
+        guard !isDeletingUserData, usesGoogleAccounts, let workspace, let custody,
               let context else { return }
         if let captureWindow {
             captureWindow.show(); return
@@ -41,7 +41,7 @@ extension SystemAccountHost {
                 try await workspace.beginLink(replacing: account)
             }
             guard let link = workspace.capture else { return }
-            let intent = try await service.captureIntent(link.id, context: context)
+            let intent = try await captureIntent(link.id, context: context)
             let store = try await custody.captureStore(for: intent)
             let scope = generation
             let model = CookieCaptureModel(
@@ -63,6 +63,13 @@ extension SystemAccountHost {
             captureWindow = window
             window.show()
         } catch { self.error = "Account sign-in could not open. Try again." }
+    }
+
+    private func captureIntent(_ id: AccountLinkID, context: ServiceSessionContext) async throws
+        -> AccountLinkRecord {
+        if let nativeService { return try await nativeService.captureIntent(id, context: context) }
+        guard let service else { throw ServiceFailure.overloaded }
+        return try await service.captureIntent(id, context: context)
     }
 
     /// After the browser hands over a sign-in: an account already in Kibble is

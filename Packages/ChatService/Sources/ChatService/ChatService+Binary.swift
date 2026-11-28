@@ -7,33 +7,23 @@ extension ChatService: ServiceBinaryEndpoint {
     ) async throws -> ServiceBinaryFrame {
         guard header.count <= ServiceBinaryLimits.maximumHeaderBytes,
               body.count <= ServiceBinaryLimits.maximumChunkBytes else { throw ServiceFailure.frameTooLarge }
-        let request = try ServiceCodec.decode(ServiceRequest.self, from: header)
+        let request = try ServiceRequestDecoding.decode(header)
         do {
-            _ = try ServiceAPIVersion.current.negotiated(with: request.header.version)
-            try request.validateBinaryBody(body)
-            guard restoredForSubscriptions, !shuttingDown else { throw ServiceFailure.overloaded }
-            if let deadline = request.header.deadline,
-               deadline <= Date() {
-                throw ServiceFailure.deadlineExceeded
-            }
-            guard let id = request.header.accountID, context.allowsAccount(id),
-                  let record = records[id], record.principalID == context.principalID else {
-                throw ServiceFailure.notAuthorized
-            }
-            guard request.header.accountRevision == record.currentRevision
-            else { throw ServiceFailure.staleAccount }
-            try checkAuthentication(record)
-            guard record.isEnabled, !record.isRemoving, !changing.contains(id) else {
-                throw ServiceFailure.accountDisabled
-            }
-            guard let runtime = runtimes[id] else { throw ServiceFailure.overloaded }
-            return try await runtime.handleBinary(request, body: body, context: context)
+            try ServiceAdmission.checkVersion(request.header.version)
+            let chunk = try ServiceTransferChunk(request: request, bodyBytes: body.count)
+            try ServiceAdmission.checkAvailability(
+                ready: restoredForSubscriptions && !shuttingDown, deadline: request.header.deadline
+            )
+            let record = request.header.accountID.flatMap { records[$0] }
+            try ServiceAdmission.binary(admissionFacts(for: request.header, record: record, context: context))
+            guard let record, let runtime = runtimes[record.id] else { throw ServiceFailure.internalFailure }
+            return try await runtime.handleBinary(request, chunk: chunk, body: body, context: context)
         } catch {
             return try ServiceBinaryFrame(
-                header: ServiceCodec.encode(ServiceResponse(
+                header: ServiceReplyEncoding.encode(
                     replyingTo: request,
                     result: .failure(serviceFailure(error))
-                )),
+                ),
                 body: Data()
             )
         }

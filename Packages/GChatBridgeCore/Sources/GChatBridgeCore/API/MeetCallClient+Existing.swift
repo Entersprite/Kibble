@@ -46,6 +46,25 @@ public extension MeetCallClient {
         return MeetResolvedCall(space: space, token: token)
     }
 
+    /// Continue a provider resolution supplied by the trusted embedded host.
+    /// The token and response remain inside the call driver.
+    func resumeResolvedLink(
+        response: Data,
+        token: String,
+        expected: MeetJoinLink,
+        isIncoming: Bool = false
+    ) throws -> MeetResolvedCall {
+        guard (1 ... 8192).contains(token.utf8.count),
+              token.utf8.allSatisfy({ (32 ... 126).contains($0) }) else {
+            throw MeetCallClientError.missingMeetingToken
+        }
+        let space = try MeetCallWire.resolvedSpace(from: response)
+        guard try MeetJoinLink(space.url) == expected else {
+            throw MeetCallWire.WireError.malformedResponse
+        }
+        return MeetResolvedCall(space: space, token: token, isIncoming: isIncoming)
+    }
+
     /// Display metadata for the resolved call. The agenda can be absent even
     /// when the call admits a device.
     func fetchMeetingAgendaTitle(_ call: MeetResolvedCall) async throws -> String? {

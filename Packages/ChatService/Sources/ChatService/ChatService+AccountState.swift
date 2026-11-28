@@ -13,46 +13,37 @@ struct RuntimeStatusEntry: Sendable {
     let status: RuntimeStatus
 }
 
-struct AccountStateSubscriber {
-    let context: ServiceSessionContext
-    let continuation: AsyncThrowingStream<Data, any Error>.Continuation
-}
-
 extension ChatService {
     public func accountStates(_ bytes: Data, context: ServiceSessionContext) throws
         -> AsyncThrowingStream<Data, any Error> {
         guard bytes.count <= 4 * 1024 * 1024 else { throw ServiceFailure.frameTooLarge }
-        let request = try ServiceCodec.decode(ServiceRequest.self, from: bytes)
-        _ = try ServiceAPIVersion.current.negotiated(with: request.header.version)
+        let request = try ServiceRequestDecoding.decode(bytes)
+        try ServiceAdmission.checkVersion(request.header.version)
         _ = try request.decodePayload(WatchAccounts.self)
-        guard restoredForSubscriptions, !shuttingDown else { throw ServiceFailure.overloaded }
-        if let deadline = request.header.deadline, deadline <= Date() {
-            throw ServiceFailure.deadlineExceeded
-        }
-        guard accountSubscribers.count < maximumAccountSubscriptions else { throw ServiceFailure.overloaded }
-        let initial = try encodedAccountState(context)
-        let id = UUID()
-        let (stream, continuation) = AsyncThrowingStream<Data, any Error>.makeStream(
-            bufferingPolicy: .bufferingNewest(1)
+        try ServiceAdmission.checkAvailability(
+            ready: restoredForSubscriptions && !shuttingDown, deadline: request.header.deadline
         )
-        accountSubscribers[id] = AccountStateSubscriber(context: context, continuation: continuation)
+        let plan = try accountWatchers.plan()
+        let initial = try encodedAccountState(context)
+        let (stream, continuation) = AsyncThrowingStream<Data, any Error>.makeStream(
+            bufferingPolicy: .bufferingNewest(plan.buffer)
+        )
+        let subscriber = AccountStateSubscriber(context: context, continuation: continuation)
+        let handle = try accountWatchers.register(subscriber, plan: plan)
         continuation.yield(initial)
         continuation.onTermination = { [weak self] _ in
-            Task { await self?.removeAccountSubscriber(id) }
+            Task { await self?.removeAccountSubscriber(handle) }
         }
         return stream
     }
 
-    private func removeAccountSubscriber(_ id: UUID) {
-        accountSubscribers[id] = nil
+    private func removeAccountSubscriber(_ handle: AccountWatchHandle) {
+        accountWatchers.remove(handle)
     }
 
     func pendingLinks(_ context: ServiceSessionContext) -> [AccountLinkSummary] {
-        guard context.canLinkAccounts else { return [] }
-        return links.values.filter {
-            $0.principalID == context.principalID && $0.deviceID == context.deviceID &&
-                ($0.targetAccountID.map { context.allowsAccount($0) } ?? true) &&
-                !["completed", "canceled", "alreadyConnected"].contains($0.phase)
+        links.values.filter {
+            AccountWatchCore.visible($0, to: context)
         }.sorted { $0.id.rawValue < $1.id.rawValue }.map(\.summary)
     }
 
@@ -61,17 +52,16 @@ extension ChatService {
         records.values.sorted {
             ($0.position ?? .max, $0.id.rawValue) < ($1.position ?? .max, $1.id.rawValue)
         }.compactMap { record in
-            guard record.principalID == context.principalID, context.allowsAccount(record.id)
-            else { return nil }
+            guard AccountWatchCore.visible(record, to: context) else { return nil }
             return accountSummary(record)
         }
     }
 
     func accountSummary(_ record: AccountRecord) -> AccountSummary {
         let status = runtimeStatuses[record.id]
-        let active = record.isEnabled && !record.isRemoving && record.authenticationState == nil &&
-            status?.instanceID == runtimes[record.id]?.instanceID && status?.revision == record
-            .currentRevision
+        let active = AccountWatchCore.ready(
+            record, status: status, runtimeID: runtimes[record.id]?.instanceID
+        )
         return AccountSummary(
             id: record.id, selfID: record.selfID, label: record.label,
             connection: active ? status?.status.connection ?? .idle : .disconnected(reason: nil, issue: nil),
@@ -153,21 +143,11 @@ extension ChatService {
     }
 
     func accountStateChanged() {
-        for subscriber in accountSubscribers.values {
-            do {
-                try subscriber.continuation.yield(encodedAccountState(subscriber.context))
-            } catch {
-                subscriber.continuation.finish(throwing: error)
-            }
-        }
+        accountWatchers.publish { try encodedAccountState($0) }
     }
 
     private func encodedAccountState(_ context: ServiceSessionContext) throws -> Data {
-        let bytes = try ServiceCodec.encode(AccountStateSnapshot(
-            accounts: accountSummaries(context), pendingLinks: pendingLinks(context)
-        ))
-        guard bytes.count <= 4 * 1024 * 1024 else { throw ServiceFailure.frameTooLarge }
-        return bytes
+        try AccountWatchCore.encode(accounts: accountSummaries(context), pendingLinks: pendingLinks(context))
     }
 
     func runtimeStatusChanged(

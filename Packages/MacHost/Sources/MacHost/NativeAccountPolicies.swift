@@ -38,9 +38,17 @@ struct NativeAccountPolicies: AccountPolicyStore, AccountPolicyForgetting, Defau
             throw ServiceFailure.unsupportedOperation
         }
         try forgetting.forgetPolicy(for: account)
+        Self.forgetPreferences(
+            namespace: namespace, identity: account.selfID, preferenceSuite: preferenceSuite
+        )
+    }
+
+    nonisolated static func forgetPreferences(
+        namespace: String, identity: Member.ID, preferenceSuite: String?
+    ) {
         let preferences = preferenceSuite.flatMap(UserDefaults.init(suiteName:)) ?? .standard
         AppEnvironment.forgetPersonalPreferences(
-            namespace: namespace, identity: account.selfID, in: preferences
+            namespace: namespace, identity: identity, in: preferences
         )
     }
 }

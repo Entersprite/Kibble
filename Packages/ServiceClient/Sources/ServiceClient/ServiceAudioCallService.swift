@@ -117,7 +117,7 @@ public final class ServiceAudioCallService: ExistingAudioCallService, Conversati
     }
 
     public var canPreviewMeetingLinks: Bool {
-        canJoinMeetingLinks && projection.currentState?.supportsMeetingLinkPreview == true
+        !projection.isConnectionUnavailable && projection.currentState?.supportsMeetingLinkPreview == true
     }
 
     public func previewMeetingTitle(at url: URL) async throws -> String? {

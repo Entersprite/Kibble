@@ -10,10 +10,9 @@ public extension MeetDeviceSession {
         guard MeetDeviceWire.validDevice(target), target.hasPrefix(space.name + "/devices/") else {
             throw MeetCallWire.WireError.invalidIdentifier
         }
-        let reply = try await send(
-            "MeetingDeviceService/UpdateMeetingDevice",
-            body: MeetDeviceWire.setPinForEveryone(device: target, pinned: pinned), isDevice: true
-        )
+        let reply = try await exchangeDevice(.init(.pin, targets: [target], enabled: pinned)) {
+            MeetDeviceWire.setPinForEveryone(device: target, pinned: pinned)
+        }
         try Task.checkCancellation()
         guard !closed else { throw MeetDeviceSessionError.closed }
         let receipt = try MeetDeviceWire.device(from: reply.body, in: space.name)
@@ -34,9 +33,9 @@ public extension MeetDeviceSession {
         try begin()
         defer { busy = false }
         let local = try validateModerationTarget(target)
-        let response = try await send(
-            "MeetingDeviceService/BlockUser", body: MeetDeviceWire.blockUser(device: target), isDevice: true
-        )
+        let response = try await exchangeDevice(.init(.block, targets: [target])) {
+            MeetDeviceWire.blockUser(device: target)
+        }
         try Task.checkCancellation()
         guard !closed else { throw MeetDeviceSessionError.closed }
         let affected = try MeetDeviceWire.affectedDevices(from: response.body, in: space.name)
@@ -50,12 +49,13 @@ public extension MeetDeviceSession {
         try begin()
         defer { busy = false }
         _ = try validateModerationTarget(target)
-        let response = try await send(
-            "MeetingDeviceService/UpdateMeetingDevice",
-            body: toWaitingRoom ? MeetDeviceWire.sendToWaitingRoom(device: target)
-                : MeetDeviceWire.removeParticipant(device: target),
-            isDevice: true
-        )
+        let response = try await exchangeDevice(.init(
+            toWaitingRoom ? .sendToWaitingRoom : .remove,
+            targets: [target]
+        )) {
+            toWaitingRoom ? MeetDeviceWire.sendToWaitingRoom(device: target)
+                : MeetDeviceWire.removeParticipant(device: target)
+        }
         try Task.checkCancellation()
         guard !closed else { throw MeetDeviceSessionError.closed }
         let payload = try MeetProto.decode(response.body)
@@ -90,19 +90,13 @@ public extension MeetDeviceSession {
                   target != device.name && MeetDeviceWire.validDevice(target)
                       && target.hasPrefix(space.name + "/devices/")
               }) else { throw MeetCallWire.WireError.invalidIdentifier }
+        let reply = try await exchangeDevice(.init(.mute, targets: targets, bulk: bulk)) {
+            bulk ? MeetDeviceWire.bulkAudioMute(space: space.name, targets: targets, requester: device.name)
+                : MeetDeviceWire.audioMute(device: targets[0], requester: device.name)
+        }
+        try Task.checkCancellation()
+        guard !closed else { throw MeetDeviceSessionError.closed }
         if bulk {
-            let body = MeetDeviceWire.bulkAudioMute(
-                space: space.name,
-                targets: targets,
-                requester: device.name
-            )
-            let reply = try await send(
-                "MeetingDeviceService/BulkUpdateMeetingDevices",
-                body: body,
-                isDevice: true
-            )
-            try Task.checkCancellation()
-            guard !closed else { throw MeetDeviceSessionError.closed }
             return try MeetDeviceWire.confirmedBulkUpdates(
                 reply.body,
                 space: space.name,
@@ -112,10 +106,6 @@ public extension MeetDeviceSession {
             }
         }
         let target = targets[0]
-        let body = MeetDeviceWire.audioMute(device: target, requester: device.name)
-        let reply = try await send("MeetingDeviceService/UpdateMeetingDevice", body: body, isDevice: true)
-        try Task.checkCancellation()
-        guard !closed else { throw MeetDeviceSessionError.closed }
         let received = try MeetDeviceWire.device(from: reply.body, in: space.name)
         guard received.name == target,
               received.audioMuteRequester.map({ $0 == device.name }) ?? true else {
@@ -130,10 +120,9 @@ public extension MeetDeviceSession {
         guard !closed, mediaConnected, let device, device.joinState == 1 else {
             throw MeetDeviceSessionError.notJoined
         }
-        let body = MeetDeviceWire.audioMute(device: device.name, requester: nil)
-        let reply = try await send(
-            "MeetingDeviceService/UpdateMeetingDevice", body: body, isDevice: true, timeout: .seconds(5)
-        )
+        let reply = try await exchangeDevice(.init(.acknowledgeMute)) {
+            MeetDeviceWire.audioMute(device: device.name, requester: nil)
+        }
         try Task.checkCancellation()
         guard !closed else { throw MeetDeviceSessionError.closed }
         let received = try MeetDeviceWire.device(from: reply.body, in: space.name)

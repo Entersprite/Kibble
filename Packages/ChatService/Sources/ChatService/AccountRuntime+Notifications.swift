@@ -25,7 +25,7 @@ extension AccountRuntime {
         }
     }
 
-    private func drainNotifications(epoch: UUID) async throws {
+    private func drainNotifications(epoch: RuntimeEpoch) async throws {
         guard let host = notificationHost,
               let outbox = storage as? any ServiceNotificationStorage else { return }
         let page = try outbox.notifications(for: host.deviceID)

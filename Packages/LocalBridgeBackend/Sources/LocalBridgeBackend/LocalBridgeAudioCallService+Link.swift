@@ -61,6 +61,31 @@ extension LocalBridgeAudioCallService: MeetingLinkAudioCallService {
     }
 
     public func joinMeeting(at url: URL, callID: UUID, media: MeetingJoinMedia) async throws {
+        try await joinMeeting(at: url, callID: callID, media: media, hosted: nil)
+    }
+
+    /// The embedding service already verified the chosen account. The media
+    /// driver can establish a Meet context without starting another Chat listener.
+    public func joinHostedMeeting(
+        at url: URL, callID: UUID, media: MeetingJoinMedia, resolution: HostedMeetingResolution,
+        conversation: ConversationCallTarget? = nil,
+        signaling: @escaping HostedMeetRPC
+    ) async throws {
+        guard conversation == nil || conversation?.conversationID != nil else {
+            throw CancellationError()
+        }
+        try await joinMeeting(
+            at: url, callID: callID, media: media, conversation: conversation, hosted: .init(
+                resolution: resolution,
+                signaling: .init(rpc: signaling)
+            )
+        )
+    }
+
+    private func joinMeeting(
+        at url: URL, callID: UUID, media: MeetingJoinMedia, conversation: ConversationCallTarget? = nil,
+        hosted: HostedMeeting?
+    ) async throws {
         let link = try MeetJoinLink(url)
         guard !hasCall, operation == nil, !isStopping else {
             throw ChatError.unsupported(capability: "meetingLinks")
@@ -70,15 +95,23 @@ extension LocalBridgeAudioCallService: MeetingLinkAudioCallService {
         incomingHandle = nil
         snapshot = nil
         publishConversation(.init(
-            id: callID, target: .init(meetingURL: link.url, displayName: "Meeting"), phase: .connecting,
+            id: callID, target: conversation ?? .init(meetingURL: link.url, displayName: "Meeting"),
+            phase: .connecting,
             isMuted: media.microphoneMuted
         ))
         let scope = callScope
         try await runOperation(id: callID, scope: scope, canWaitForAdmission: true) {
-            try await self.waitForCallContext(callID: callID, scope: scope)
-            let prepared = try await self.trial.prepareMeetingLink(link.url)
+            if hosted != nil {
+                try await self.trial.prepareHostedMeetingContext()
+                try self.checkCall(callID, scope: scope)
+            } else {
+                try await self.waitForCallContext(callID: callID, scope: scope)
+            }
+            let prepared = try await self.trial.prepareMeetingLink(link.url, hosted: hosted)
             try self.checkCall(callID, scope: scope)
-            self.readMeetingAgenda(preparedID: prepared.id, callID: callID, scope: scope)
+            if conversation == nil {
+                self.readMeetingAgenda(preparedID: prepared.id, callID: callID, scope: scope)
+            }
             try await self.connect(prepared.id, id: callID, scope: scope, joinMedia: media)
             try self.checkCall(callID, scope: scope)
         }

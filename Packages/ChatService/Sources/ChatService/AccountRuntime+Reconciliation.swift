@@ -52,7 +52,7 @@ extension AccountRuntime {
         historyVersions[id] = UUID()
     }
 
-    func reconcileWorld(backend: any ChatBackend, epoch: UUID) async throws -> [Conversation] {
+    func reconcileWorld(backend: any ChatBackend, epoch: RuntimeEpoch) async throws -> [Conversation] {
         try checkEpoch(epoch)
         let version = worldVersion
         let baseline = try storage.conversations()
@@ -79,7 +79,7 @@ extension AccountRuntime {
 
     func reconcileMessages(
         in conversation: Conversation.ID, before: Message.ID?, thread: MessageThread.ID? = nil,
-        backend: any ChatBackend, epoch: UUID
+        backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> MessagePage {
         try checkEpoch(epoch)
         let version = historyVersions[conversation]
@@ -111,7 +111,7 @@ extension AccountRuntime {
         )
     }
 
-    func reconcileFollowedThreads(backend: any ChatBackend, epoch: UUID) async throws -> [Message] {
+    func reconcileFollowedThreads(backend: any ChatBackend, epoch: RuntimeEpoch) async throws -> [Message] {
         try checkEpoch(epoch)
         let world = historyWorldVersion
         let versions = historyVersions

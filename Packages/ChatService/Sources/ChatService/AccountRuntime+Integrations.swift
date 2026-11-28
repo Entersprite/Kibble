@@ -4,7 +4,7 @@ import Foundation
 
 extension AccountRuntime {
     func dispatchIntegrations(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         switch request.operation {
         case GetConversationEmail.operation:
@@ -49,7 +49,7 @@ extension AccountRuntime {
     }
 
     private func dispatchIntegrationListing(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         guard capabilities.canManageConversationWebhooks || capabilities.canManageConversationApps else {
             throw ServiceFailure.unsupportedOperation

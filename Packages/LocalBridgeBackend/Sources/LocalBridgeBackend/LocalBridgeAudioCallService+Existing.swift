@@ -1,5 +1,22 @@
 import ChatKit
 import Foundation
+import GChatBridgeCore
+
+/// Direct-call work dispatched by the account service to a trusted media driver.
+public struct HostedDirectCall: Sendable {
+    let recipient: AudioCallRecipient
+    let beforeRing: (@MainActor @Sendable () async throws -> Void)?
+    let incoming: Bool
+
+    public init(
+        recipient: AudioCallRecipient, beforeRing: (@MainActor @Sendable () async throws -> Void)?,
+        incoming: Bool = false
+    ) {
+        self.recipient = recipient
+        self.beforeRing = beforeRing
+        self.incoming = incoming
+    }
+}
 
 extension LocalBridgeAudioCallService: ExistingAudioCallService {
     public var canJoinExistingCalls: Bool {
@@ -11,21 +28,36 @@ extension LocalBridgeAudioCallService: ExistingAudioCallService {
               let person = people.values.first(where: { Self.recipient($0) == recipient }) else {
             throw ChatError.unsupported(capability: "joinExistingAudioCall")
         }
-        callScope = UUID()
-        muteSequence = 0
-        incomingHandle = nil
-        let current = AudioCallSnapshot(
-            id: callID, recipient: recipient, direction: .outgoing, phase: .connecting
+        try await runDirectCall(to: recipient, callID: callID) {
+            try await self.trial.prepareExisting(person: person.id)
+        }
+    }
+
+    public func joinHostedDirect(
+        at url: URL, callID: UUID, direct: HostedDirectCall, resolution: HostedMeetingResolution,
+        signaling: @escaping HostedMeetRPC
+    ) async throws {
+        let recipient = direct.recipient
+        let conversation = recipient.conversationID.rawValue
+        guard !hasCall, operation == nil, !isStopping, conversation.hasPrefix("dm/"),
+              conversation.count > 3 else { throw CancellationError() }
+        let target = MeetDMCallTrial.Target(
+            conversationID: recipient.conversationID,
+            dmID: String(conversation.dropFirst(3)), calleeID: recipient.memberID.rawValue
         )
-        conversationSnapshot = nil
-        snapshot = current
-        continuation.yield(.snapshot(current))
-        let scope = callScope
-        try await runOperation(id: callID, scope: scope) {
-            let prepared = try await self.trial.prepareExisting(person: person.id)
-            try self.checkCall(callID, scope: scope)
-            try await self.connect(prepared.id, id: callID, scope: scope)
-            try self.checkCall(callID, scope: scope)
+        guard !direct.incoming || direct.beforeRing == nil else { throw CancellationError() }
+        let hosted = HostedMeeting(
+            resolution: resolution, signaling: .init(rpc: signaling),
+            directTarget: target, permitsInvitation: direct.beforeRing != nil, incoming: direct.incoming
+        )
+        let scope = sessionScope
+        try await runDirectCall(
+            to: recipient, callID: callID, direction: direct.incoming ? .incoming : .outgoing,
+            beforeRing: direct.beforeRing
+        ) {
+            try await self.trial.prepareHostedMeetingContext()
+            try self.checkSession(scope)
+            return try await self.trial.prepareMeetingLink(url, hosted: hosted)
         }
     }
 }

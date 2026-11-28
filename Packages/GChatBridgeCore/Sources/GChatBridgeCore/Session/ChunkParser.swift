@@ -1,11 +1,8 @@
-import Foundation
+internal import KibbleCoreFFI
 
 /// Why a chunk stream could not be framed.
 ///
-/// All three mean the same thing operationally — the stream is not what this
-/// code understands and continuing would desynchronise it — but they are kept
-/// apart because the first is a protocol change and the others are a broken or
-/// hostile peer.
+/// The framing errors distinguish length syntax, size, and payload encoding.
 public enum ChunkParserError: Error, Hashable, CustomStringConvertible {
     /// The bytes before the first newline were not a length.
     ///
@@ -22,6 +19,9 @@ public enum ChunkParserError: Error, Hashable, CustomStringConvertible {
     /// A length was declared that this client will not wait for.
     case declaredLengthTooLarge(String)
 
+    /// The declared boundary did not contain complete, valid UTF-8 scalars.
+    case invalidPayloadEncoding
+
     public var description: String {
         switch self {
         case let .malformedLengthPrefix(length, isASCII):
@@ -29,6 +29,8 @@ public enum ChunkParserError: Error, Hashable, CustomStringConvertible {
                 + "\(length) character(s), \(isASCII ? "ASCII" : "non-ASCII")"
         case let .declaredLengthTooLarge(length):
             "a chunk declared a length of \(length), which exceeds the limit"
+        case .invalidPayloadEncoding:
+            "a chunk payload did not contain valid UTF-8 at the declared boundary"
         }
     }
 }
@@ -43,9 +45,7 @@ public enum ChunkParserError: Error, Hashable, CustomStringConvertible {
 ///
 /// Not bytes, and not characters. The number is JavaScript's `String.length`,
 /// which counts UTF-16 code units, so a non-BMP character — an emoji — counts
-/// **two**. The reference implementation emulates this by re-encoding the whole
-/// buffer to UTF-16 and doubling the declared length; Swift has a UTF-16 view,
-/// so the same rule is expressed directly.
+/// **two**.
 ///
 /// This distinction was **never exercised by live traffic** (`findings.md` §4):
 /// no captured chunk contained a non-BMP character, and on pure-BMP text all
@@ -92,73 +92,35 @@ public struct ChunkParser: Sendable {
     /// spans several reads.
     public mutating func chunks(from newBytes: some Sequence<UInt8>) throws -> [String] {
         buffer.append(contentsOf: newBytes)
+        var consumed = 0
+        defer { buffer.removeFirst(consumed) }
+
         var completed: [String] = []
-        while let chunk = try nextChunk() {
-            completed.append(chunk)
-        }
-        return completed
-    }
-
-    private mutating func nextChunk() throws -> String? {
-        let decodable = Self.completeUTF8Prefix(of: buffer)
-        guard decodable > 0 else { return nil }
-        let text = String(decoding: buffer[0 ..< decodable], as: UTF8.self)
-
-        // No newline yet means the length itself is still arriving.
-        guard let newline = text.firstIndex(of: "\n") else { return nil }
-        let digits = text[text.startIndex ..< newline]
-        guard !digits.isEmpty, digits.allSatisfy({ $0.isASCII && $0.isNumber }) else {
-            throw ChunkParserError.malformedLengthPrefix(
-                length: digits.count,
-                isASCII: digits.allSatisfy(\.isASCII)
-            )
-        }
-        guard let length = Int(digits), length <= Self.maximumChunkLength else {
-            throw ChunkParserError.declaredLengthTooLarge(String(digits))
-        }
-
-        // The prefix is ASCII digits plus a newline, so its UTF-16 length is
-        // its character count. The payload's is the declared number.
-        let units = Array(text.utf16)
-        let prefixLength = digits.count + 1
-        guard units.count - prefixLength >= length else { return nil }
-
-        let payload = String(decoding: units[prefixLength ..< prefixLength + length], as: UTF16.self)
-        // Dropped in UTF-8 terms because that is what the buffer holds. Derived
-        // from the decoded text rather than from the declared length, which is
-        // in different units and would be wrong for anything non-ASCII.
-        buffer.removeFirst(String(digits).utf8.count + 1 + payload.utf8.count)
-        return payload
-    }
-
-    /// How many leading bytes form complete UTF-8 sequences.
-    ///
-    /// Only the tail can be incomplete, and a UTF-8 sequence is at most four
-    /// bytes, so this walks back at most four looking for the lead byte and asks
-    /// whether its sequence finished. Anything that is not valid UTF-8 at all is
-    /// handed on whole, for the decoder to render as replacement characters —
-    /// that is a corrupt stream rather than an incomplete one, and holding bytes
-    /// back would stall instead of surfacing it.
-    static func completeUTF8Prefix(of bytes: [UInt8]) -> Int {
-        var index = bytes.count
-        var seen = 0
-        while index > 0, seen < 4 {
-            index -= 1
-            seen += 1
-            let byte = bytes[index]
-            if byte & 0b1100_0000 == 0b1000_0000 {
-                continue // a continuation byte; the lead is further back
+        while true {
+            let frame = buffer.withUnsafeBufferPointer { bytes in
+                let pending = UnsafeBufferPointer(rebasing: bytes[consumed...])
+                return kibble_webchannel_inspect(pending.baseAddress, pending.count)
             }
-            let needed: Int
-            switch byte {
-            case 0x00 ... 0x7F: needed = 1
-            case 0xC0 ... 0xDF: needed = 2
-            case 0xE0 ... 0xEF: needed = 3
-            case 0xF0 ... 0xF7: needed = 4
-            default: return bytes.count // not a lead byte: corrupt, not partial
+
+            switch Int(frame.status) {
+            case KIBBLE_FRAME_INCOMPLETE:
+                return completed
+            case KIBBLE_FRAME_COMPLETE:
+                let payload = (consumed + frame.payload_start) ..< (consumed + frame.end)
+                completed.append(String(decoding: buffer[payload], as: UTF8.self))
+                consumed += frame.end
+            case KIBBLE_FRAME_MALFORMED_LENGTH:
+                let prefix = String(decoding: buffer[consumed ..< consumed + frame.end], as: UTF8.self)
+                // Preserve Swift's character count and content-free diagnostics.
+                throw ChunkParserError.malformedLengthPrefix(
+                    length: prefix.count, isASCII: prefix.allSatisfy(\.isASCII)
+                )
+            case KIBBLE_FRAME_LENGTH_TOO_LARGE:
+                let digits = String(decoding: buffer[consumed ..< consumed + frame.end], as: UTF8.self)
+                throw ChunkParserError.declaredLengthTooLarge(digits)
+            default:
+                throw ChunkParserError.invalidPayloadEncoding
             }
-            return seen >= needed ? bytes.count : index
         }
-        return bytes.count
     }
 }

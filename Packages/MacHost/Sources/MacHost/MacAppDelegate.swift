@@ -140,7 +140,12 @@ public final class MacAppDelegate: NSObject, NSApplicationDelegate {
         let arguments = LaunchArguments.fromCommandLine()
         guard arguments.backend == .local,
               !CommandLine.arguments.contains(where: { $0.hasPrefix("--probe=") }) else { return nil }
-        return SystemAccountHost(notifications: notifications, usesGoogleAccounts: true)
+        #if DEBUG
+            if CommandLine.arguments.contains("--swift-account-service") {
+                return SystemAccountHost(notifications: notifications, usesGoogleAccounts: true)
+            }
+        #endif
+        return SystemAccountHost(notifications: notifications, nativeInstallation: .local)
     }
 
     /// Whether this launch delivers native notifications. The multi-account

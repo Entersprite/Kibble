@@ -10,7 +10,7 @@ struct HeldHistoryUrgency {
 
 extension AccountRuntime {
     func withProviderWork<Value: Sendable>(
-        epoch: UUID, urgency: WorkUrgency? = nil, _ operation: @Sendable () async throws -> Value
+        epoch: RuntimeEpoch, urgency: WorkUrgency? = nil, _ operation: @Sendable () async throws -> Value
     ) async throws -> Value {
         let id = UUID()
         try await providerWork.acquire(id, owner: instanceID, urgency: urgency)
@@ -28,7 +28,7 @@ extension AccountRuntime {
     /// A provider history read of `conversation`. It is interactive while a
     /// person waits for that conversation's history, including after it queued.
     func withHistoryWork<Value: Sendable>(
-        in conversation: Conversation.ID, epoch: UUID, _ operation: @Sendable () async throws -> Value
+        in conversation: Conversation.ID, epoch: RuntimeEpoch, _ operation: @Sendable () async throws -> Value
     ) async throws -> Value {
         let urgency = holdHistoryUrgency(conversation)
         defer { dropHistoryUrgency(conversation) }

@@ -5,6 +5,29 @@ import Foundation
 import LocalBridgeBackend
 
 extension SystemLaunchServices {
+    static func startNativeAccount(
+        _ target: NativeGoogleStartTarget, custody: LocalAccountCustody, endpoint: NativeServiceEndpoint
+    ) async throws {
+        try await endpoint.prepareGoogleStart(target)
+        let credentials: NativeGoogleCredentials
+        do {
+            let store = try await custody.credentialStore(
+                account: target.account, generation: target.credentialGeneration,
+                expectedIdentity: target.selfID
+            )
+            credentials = try await store.prepareNativeProvider(expectedIdentity: target.selfID)
+        } catch ChatError.notAuthenticated {
+            try await endpoint.reportGooglePreparationAuthenticationLoss(target)
+            throw ChatError.notAuthenticated
+        }
+        do {
+            try await endpoint.startGoogle(for: target, credentials: credentials)
+        } catch {
+            await credentials.close()
+            throw error
+        }
+    }
+
     /// Each enabled account owns a separate provider and native media binding.
     static func accountProvider(
         for account: AccountRecord, custody: LocalAccountCustody,

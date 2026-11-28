@@ -4,7 +4,8 @@ import Foundation
 
 extension AccountRuntime {
     func dispatchUpload(
-        _ request: ServiceRequest, backend: any ChatBackend, context: ServiceSessionContext?, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, context: ServiceSessionContext?,
+        epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         guard let context else { throw ServiceFailure.notAuthorized }
         switch request.operation {
@@ -42,7 +43,8 @@ extension AccountRuntime {
     }
 
     private func beginUpload(
-        _ payload: BeginUploadTransfer, backend: any ChatBackend, context: ServiceSessionContext, epoch: UUID
+        _ payload: BeginUploadTransfer, backend: any ChatBackend, context: ServiceSessionContext,
+        epoch: RuntimeEpoch
     ) async throws -> UploadTransfer {
         guard backend.capabilities.canSendAttachments, transferStorage != nil,
               storage is any ServiceUploadReferences else { throw ServiceFailure.unsupportedOperation }
@@ -99,7 +101,7 @@ extension AccountRuntime {
     }
 
     func authorizeUploadConversation(
-        _ conversation: Conversation.ID, backend: any ChatBackend, epoch: UUID
+        _ conversation: Conversation.ID, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws {
         for _ in 0 ..< 3 {
             guard try storage.conversation(conversation) != nil else { throw ServiceFailure.notAuthorized }
@@ -135,15 +137,13 @@ extension AccountRuntime {
         let id = request.transferID
         var slot = try currentUpload(id, owner: TransferOwner(context))
         guard slot.job == nil, let files = transferStorage else { throw ServiceFailure.operationConflict }
-        guard request.offset <= Int64(slot.received),
-              request.offset + Int64(body.count) <= Int64(slot.request.metadata.byteSize) else {
-            throw ServiceFailure.invalidRequest
-        }
-        let next = request.offset + Int64(body.count)
-        if request.offset < Int64(slot.received) {
-            guard next <= Int64(slot.received),
-                  try files.read(id, at: request.offset, count: body.count) == body
-            else { throw ServiceFailure.operationConflict }
+        let (requiresRetry, receipt) = try ServiceTransferChunk.writeSpan(
+            request, staged: slot.received, length: slot.request.metadata.byteSize
+        )
+        if requiresRetry {
+            guard try files.read(id, at: request.offset, count: body.count) == body else {
+                throw ServiceFailure.operationConflict
+            }
         } else {
             do {
                 try files.append(body, to: id, at: request.offset)
@@ -155,9 +155,7 @@ extension AccountRuntime {
             slot.received += body.count
             uploads[id] = slot
         }
-        return TransferChunkReceipt(
-            transferID: id, nextOffset: next, isComplete: next == Int64(slot.request.metadata.byteSize)
-        )
+        return receipt
     }
 
     func cancelUpload(_ id: ServiceTransferID, owner: TransferOwner) async throws {

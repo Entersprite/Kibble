@@ -4,7 +4,7 @@ import Foundation
 
 extension AccountRuntime {
     func readMessagePins(
-        in conversation: Conversation.ID, backend: any ChatBackend, epoch: UUID
+        in conversation: Conversation.ID, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         guard capabilities.canReadMessagePins else { throw ServiceFailure.unsupportedOperation }
         let id = UUID()
@@ -54,7 +54,7 @@ extension AccountRuntime {
     }
 
     func mutateMessagePin(
-        _ request: ServiceRequest, backend: any ChatBackend, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         let payload = try request.decodePayload(SetMessagePinned.self)
         guard capabilities.canReadMessagePins else { throw ServiceFailure.unsupportedOperation }

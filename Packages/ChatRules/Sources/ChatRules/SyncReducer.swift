@@ -9,10 +9,9 @@ import Foundation
 /// the count after the change. The events were built to be applied without
 /// knowing what came before, so there is nothing to diff against.
 ///
-/// **This file must not import a database.** It is the half of the sync layer
-/// that a bridge server runs verbatim, and the moment it knows about GRDB the
-/// server needs its own copy - which is how read state and history end up with
-/// two sources of truth. `scripts/test.sh` enforces the import ban.
+/// This reducer belongs to the Swift client replica and stays independent of
+/// storage. The Rust service reducer selects equivalent steps for canonical
+/// account state. Changes to event semantics need parity across both adapters.
 public enum SyncReducer {
     /// The writes and effects one event implies.
     ///

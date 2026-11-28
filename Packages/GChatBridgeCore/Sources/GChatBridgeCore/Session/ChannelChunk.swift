@@ -1,4 +1,5 @@
 import Foundation
+internal import KibbleCoreFFI
 
 /// Why a chunk's contents could not be read.
 ///
@@ -72,7 +73,49 @@ public struct ChannelArray: Sendable, Hashable {
 public enum ChannelChunk {
     /// Parses `[[aid, data], ...]`.
     public static func arrays(in payload: String) throws -> [ChannelArray] {
-        let value = try PBLiteValue(json: Data(payload.utf8))
+        let bytes = Data(payload.utf8)
+        let decoded = ChannelJSONEntries()
+        defer { withExtendedLifetime(decoded) {} }
+        let context = Unmanaged.passUnretained(decoded).toOpaque()
+        let result = bytes.withUnsafeBytes { buffer in
+            kibble_channel_json_arrays(
+                buffer.bindMemory(to: UInt8.self).baseAddress, buffer.count, context, readChannelEntry
+            )
+        }
+        switch Int(result.status) {
+        case KIBBLE_CHANNEL_JSON_OK:
+            do {
+                return try decoded.entries.enumerated().map {
+                    try decodeEntry($0.element, at: $0.offset, bytes: bytes)
+                }
+            } catch {
+                // Retain the original full-document diagnostics if a value codec refuses a token.
+                return try legacyArrays(bytes)
+            }
+        case KIBBLE_CHANNEL_JSON_NOT_ARRAY: throw ChannelChunkError.notAnArrayOfArrays
+        case KIBBLE_CHANNEL_JSON_MALFORMED_ARRAY: throw ChannelChunkError.malformedArray(index: result.index)
+        case KIBBLE_CHANNEL_JSON_NON_INTEGER_AID: throw ChannelChunkError.nonIntegerAid(index: result.index)
+        default: return try legacyArrays(bytes)
+        }
+    }
+
+    private static func decodeEntry(
+        _ entry: KibbleChannelJSONEntry, at index: Int, bytes: Data
+    ) throws -> ChannelArray {
+        let aid: Int
+        if entry.aid_end == 0 {
+            aid = Int(entry.aid)
+        } else {
+            let number = try PBLiteValue(json: bytes.subdata(in: entry.aid_start..<entry.aid_end))
+            guard let exact = number.intValue else { throw ChannelChunkError.nonIntegerAid(index: index) }
+            aid = exact
+        }
+        let payload = bytes.subdata(in: entry.payload_start..<entry.payload_end)
+        return try ChannelArray(aid: aid, data: PBLiteValue(json: payload))
+    }
+
+    private static func legacyArrays(_ bytes: Data) throws -> [ChannelArray] {
+        let value = try PBLiteValue(json: bytes)
         guard let entries = value.arrayValue else {
             throw ChannelChunkError.notAnArrayOfArrays
         }
@@ -95,7 +138,27 @@ public enum ChannelChunk {
     /// string-shaped would happily find the wrong field the day the shape
     /// changes.
     public static func sid(inInitialResponse response: String) throws -> String {
-        let value = try PBLiteValue(json: Data(response.utf8))
+        let bytes = Data(response.utf8)
+        let result = bytes.withUnsafeBytes { buffer in
+            kibble_channel_json_session(buffer.bindMemory(to: UInt8.self).baseAddress, buffer.count)
+        }
+        switch Int(result.status) {
+        case KIBBLE_CHANNEL_JSON_OK:
+            if result.escaped == 0 {
+                return String(decoding: bytes[(result.start + 1)..<(result.end - 1)], as: UTF8.self)
+            }
+            let literal = bytes.subdata(in: result.start..<result.end)
+            if let sid = try? JSONDecoder().decode(String.self, from: literal) {
+                return sid
+            }
+            return try legacySession(bytes)
+        case KIBBLE_CHANNEL_JSON_MISSING_SESSION: throw ChannelChunkError.noSessionIdentifier
+        default: return try legacySession(bytes)
+        }
+    }
+
+    private static func legacySession(_ bytes: Data) throws -> String {
+        let value = try PBLiteValue(json: bytes)
         guard
             let outer = value.arrayValue, let first = outer.first?.arrayValue,
             first.count >= 2, let inner = first[1].arrayValue,
@@ -108,4 +171,13 @@ public enum ChannelChunk {
         }
         return sid
     }
+}
+
+private final class ChannelJSONEntries {
+    var entries: [KibbleChannelJSONEntry] = []
+}
+
+private func readChannelEntry(_ context: UnsafeMutableRawPointer?, _ entry: KibbleChannelJSONEntry) {
+    guard let context else { return }
+    Unmanaged<ChannelJSONEntries>.fromOpaque(context).takeUnretainedValue().entries.append(entry)
 }

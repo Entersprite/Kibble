@@ -29,6 +29,12 @@ final class LocalServiceNotificationHost: ServiceNotificationHost {
         visibility(account)
     }
 
+    func clear(account: ConnectedAccountID, revision: ServiceAccountRevision) async {
+        await center.withdrawAll(in: AccountNotificationScope(
+            service: service, account: account, revision: revision
+        ))
+    }
+
     func deliver(_ bytes: Data) async throws {
         guard bytes.count <= 4 * 1024 * 1024 else { throw ServiceFailure.frameTooLarge }
         let frame = try ServiceCodec.decode(HostNotificationFrame.self, from: bytes)

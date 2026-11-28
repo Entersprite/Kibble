@@ -13,7 +13,8 @@ extension AccountRuntime {
     }
 
     func dispatchDownload(
-        _ request: ServiceRequest, backend: any ChatBackend, context: ServiceSessionContext?, epoch: UUID
+        _ request: ServiceRequest, backend: any ChatBackend, context: ServiceSessionContext?,
+        epoch: RuntimeEpoch
     ) async throws -> JSONValue {
         guard let context else { throw ServiceFailure.notAuthorized }
         switch request.operation {
@@ -35,7 +36,7 @@ extension AccountRuntime {
 
     private func beginDownload(
         _ payload: BeginDownloadTransfer, backend: any ChatBackend, context: ServiceSessionContext,
-        epoch: UUID
+        epoch: RuntimeEpoch
     ) async throws -> DownloadTransfer {
         guard let provider = backend as? any BoundedMediaBackend,
               let files = transferStorage as? any ServiceDownloadStorage,
@@ -75,7 +76,7 @@ extension AccountRuntime {
 
     private func installDownload(
         _ initial: DownloadSlot, provider: any BoundedMediaBackend,
-        files: any ServiceDownloadStorage, epoch: UUID
+        files: any ServiceDownloadStorage, epoch: RuntimeEpoch
     ) throws {
         var slot = initial
         let descriptor = slot.descriptor
@@ -141,18 +142,9 @@ extension AccountRuntime {
               let files = transferStorage else {
             throw ServiceFailure.operationConflict
         }
-        guard request.offset <= Int64(size) else { throw ServiceFailure.invalidRequest }
-        let count = min(request.count, size - Int(request.offset))
+        let (count, receipt) = try ServiceTransferChunk.readSpan(request, length: size)
         let bytes = try files.read(request.transferID, at: request.offset, count: count)
         guard bytes.count == count else { throw ServiceFailure.invalidResponse }
-        let next = request.offset + Int64(bytes.count)
-        return (
-            TransferChunkReceipt(
-                transferID: request.transferID,
-                nextOffset: next,
-                isComplete: next == Int64(size)
-            ),
-            bytes
-        )
+        return (receipt, bytes)
     }
 }

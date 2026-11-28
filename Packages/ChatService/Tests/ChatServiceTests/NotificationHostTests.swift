@@ -57,7 +57,7 @@ struct NotificationHostTests {
         let post = try #require(await harness.host.posts.first)
         #expect(try ServiceCodec.decode(HostNotificationPost.self, from: post.payload).members.count <= 16)
         let runtime = try #require(await harness.service.runtimes[first.id])
-        #expect(await runtime.subscribers.isEmpty)
+        #expect(await !runtime.hasSubscribers)
         await harness.service.shutdown()
     }
 
@@ -76,7 +76,7 @@ struct NotificationHostTests {
         let second = try await runtime.subscribe(after: nil, attachment: nil, context: context)
         try await harness.providers.incoming(account.id, count: 24)
         try await authEventually { await harness.host.posts.count == 24 }
-        #expect(await runtime.subscribers.isEmpty)
+        #expect(await !runtime.hasSubscribers)
         let posts = await harness.host.posts
         #expect(Set(posts.map(\.deliveryID)).count == 24)
         let replay = try await runtime.storage.readEvents(after: nil, limit: 256)

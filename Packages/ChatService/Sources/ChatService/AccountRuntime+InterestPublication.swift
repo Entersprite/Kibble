@@ -56,7 +56,7 @@ extension AccountRuntime {
     }
 
     private func publishReceiveInterests(
-        _ desired: ClientInterestAggregate, backend: any ChatBackend, epoch: UUID, force: Bool
+        _ desired: ClientInterestAggregate, backend: any ChatBackend, epoch: RuntimeEpoch, force: Bool
     ) async throws {
         guard force || desired.presence != publishedInterests.presence ||
             desired.conversations != publishedInterests.conversations else { return }

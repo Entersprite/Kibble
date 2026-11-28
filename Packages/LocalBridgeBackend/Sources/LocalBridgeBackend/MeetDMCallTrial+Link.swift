@@ -1,7 +1,47 @@
 import Foundation
 import GChatBridgeCore
 
+/// The embedded service's private, in-memory provider result.
+public struct HostedMeetingResolution: Decodable, Sendable {
+    let apiKey: String
+    let accountIndex: Int
+    let referer: URL
+    let rtcClientId: String
+    let debugId: String
+    let streamApplication: UInt64?
+    let streamClientVersion: String?
+    let spaceResponse: String
+    let token: String
+
+    func configuration(userAgent: String) throws -> MeetCallConfiguration {
+        guard let configuration = MeetCallConfiguration(
+            apiKey: apiKey, accountIndex: accountIndex, referer: referer, userAgent: userAgent,
+            rtcClientID: rtcClientId, debugID: debugId,
+            streamApplication: streamApplication, streamClientVersion: streamClientVersion
+        ) else { throw MeetCallBootstrapError.invalidRTCClientMetadata }
+        return configuration
+    }
+}
+
+struct HostedMeeting: Sendable {
+    let resolution: HostedMeetingResolution
+    let signaling: HostedMeetSignaling
+    var directTarget: MeetDMCallTrial.Target?
+    var permitsInvitation = false
+    var incoming = false
+}
+
 public extension MeetDMCallTrial {
+    internal func prepareHostedMeetingContext() async throws {
+        let current = generation
+        let stored = try await loadStoredSession()
+        try await ensureCurrent(stored)
+        try ensureGeneration(current)
+        context = Context(
+            stored: stored, credentials: liveCredentials(for: stored), push: nil, pushDiagnostics: []
+        )
+    }
+
     func createMeetingLink() async throws -> URL {
         guard let context else { throw MeetDMCallTrialError.signedOut }
         try await ensureCurrent(context.stored)
@@ -43,6 +83,12 @@ public extension MeetDMCallTrial {
     }
 
     func prepareMeetingLink(_ url: URL) async throws -> PreparedMeetDMCall {
+        try await prepareMeetingLink(url, hosted: nil)
+    }
+
+    internal func prepareMeetingLink(
+        _ url: URL, hosted: HostedMeeting?
+    ) async throws -> PreparedMeetDMCall {
         let link = try MeetJoinLink(url)
         await endNativeCall()
         prepared = nil
@@ -53,17 +99,34 @@ public extension MeetDMCallTrial {
             guard let context else { throw MeetDMCallTrialError.signedOut }
             try await ensureCurrent(context.stored)
             try ensureGeneration(current)
-            let client = try await loadCallClient(context, generation: current)
-            lines.append("ResolveMeetingSpace: public meeting link started (value withheld)")
-            let call = try await client.resolveExisting(code: link.code)
+            let client: MeetCallClient
+            let call: MeetResolvedCall
+            if let hosted {
+                let resolution = hosted.resolution
+                client = try MeetCallClient(
+                    configuration: resolution.configuration(userAgent: endpoints.userAgent),
+                    exchange: hosted.signaling.send,
+                    deviceExchange: hosted.signaling.device
+                )
+                call = try client.resumeResolvedLink(
+                    response: Data(resolution.spaceResponse.utf8), token: resolution.token,
+                    expected: link, isIncoming: hosted.incoming
+                )
+            } else {
+                client = try await loadCallClient(context, generation: current)
+                lines.append("ResolveMeetingSpace: public meeting link started (value withheld)")
+                call = try await client.resolveExisting(code: link.code)
+            }
+            guard (try? MeetJoinLink(call.space.url)) == link else { throw MeetDMCallTrialError.callChanged }
             lines.append("ResolveMeetingSpace: public meeting link accepted (value withheld)")
             try await ensureCurrent(context.stored)
             try ensureGeneration(current)
             let ticket = UUID()
             prepared = Prepared(
-                ticket: ticket, generation: current, target: nil,
+                ticket: ticket, generation: current, target: hosted?.directTarget,
                 context: context, client: client, call: call, ownerReportedBrowserJoin: false,
-                permitsInvitation: false, isConversationCall: true
+                permitsInvitation: hosted?.permitsInvitation == true,
+                isConversationCall: hosted?.directTarget == nil
             )
             return PreparedMeetDMCall(id: ticket, url: call.space.url)
         } catch {

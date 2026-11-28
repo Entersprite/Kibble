@@ -40,6 +40,7 @@ let package = Package(
         .package(url: "https://github.com/livekit/webrtc-xcframework.git", exact: "150.7871.3")
     ],
     targets: [
+        .binaryTarget(name: "KibbleHostFFI", path: "Artifacts/KibbleHostFFI.xcframework"),
         .target(
             name: "MacHost",
             dependencies: [
@@ -51,6 +52,7 @@ let package = Package(
                 "LocalBridgeBackend",
                 "ChatAPI",
                 "ChatService", "ServiceClient",
+                "KibbleHostFFI",
                 .product(name: "ChatServiceStorage", package: "ChatService"),
                 .product(name: "InProcessChatTransport", package: "ChatAPI"),
                 .product(name: "Sparkle", package: "Sparkle"),
@@ -59,11 +61,16 @@ let package = Package(
             // Kibble's own ringtone (`Ringtone.bundled`), the call and message
             // sounds, and the String Catalog.
             resources: [.process("Resources")],
-            swiftSettings: [.swiftLanguageMode(.v6)]
+            swiftSettings: [.swiftLanguageMode(.v6)],
+            linkerSettings: [.linkedLibrary("sqlite3")]
         ),
         .testTarget(
             name: "MacHostTests",
-            dependencies: ["MacHost", "AppCore", "ChatKit", "LocalBridgeBackend", "ChatAPI", "ChatService"],
+            dependencies: [
+                "MacHost", "AppCore", "ChatKit", "LocalBridgeBackend", "ChatAPI", "ChatService",
+                "ServiceClient",
+                .product(name: "InProcessChatTransport", package: "ChatAPI")
+            ],
             swiftSettings: [.swiftLanguageMode(.v6)]
         )
     ]

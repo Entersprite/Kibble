@@ -1,4 +1,5 @@
 import Foundation
+internal import KibbleCoreFFI
 
 /// Every `/api/` request, built in one place.
 ///
@@ -46,12 +47,7 @@ public struct APIRequests: Sendable {
         xsrfToken: String?
     ) -> HTTPRequest {
         var components = URLComponents(url: base(method), resolvingAgainstBaseURL: false)!
-        components.percentEncodedQuery = QueryEncoding.query([
-            ("c", String(counter)),
-            ("rt", "b"),
-            ("alt", "proto"),
-            ("key", apiKey)
-        ])
+        components.percentEncodedQuery = query(counter: counter)
         var fields: [(String, String)] = [
             ("content-type", "application/x-protobuf"),
             // §3.6: the response is raw binary protobuf *despite* this header.
@@ -78,5 +74,22 @@ public struct APIRequests: Sendable {
 
     private func base(_ method: String) -> URL {
         endpoints.base.appendingPathComponent("api").appendingPathComponent(method)
+    }
+
+    private func query(counter: Int) -> String {
+        var query = Data()
+        let written = withUnsafeMutablePointer(to: &query) { result in
+            Array(apiKey.utf8).withUnsafeBufferPointer { key in
+                kibble_api_write_query(
+                    Int64(counter), key.baseAddress, key.count, result
+                ) { context, bytes, count in
+                    guard let context, let bytes else { return }
+                    let buffer = UnsafeBufferPointer(start: bytes, count: count)
+                    context.assumingMemoryBound(to: Data.self).pointee.append(buffer)
+                }
+            }
+        }
+        precondition(written, "The API query writer requires a key buffer and callback")
+        return String(decoding: query, as: UTF8.self)
     }
 }

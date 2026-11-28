@@ -42,7 +42,9 @@ extension NativeMeetCallSession {
         let messageDevice = snapshot.messages == nil ? nil : await device.localDeviceName
         guard !closed else { return }
         // Never apply an older full collection after a newer mutation read-back.
-        let accepted = snapshot.versions.filter { $0.value >= (activityVersions[$0.key] ?? 0) }
+        let accepted = snapshot.versions.filter {
+            MeetActivityObservations.acceptsVersion($0.value, after: activityVersions[$0.key])
+        }
         updateActivityCollectionFailures(snapshot.unavailableFields, confirmed: Set(accepted.keys))
         let previousPermissions = localCapturePermissions
         reconcileHostControls(snapshot)
@@ -55,25 +57,16 @@ extension NativeMeetCallSession {
         if accepted[3] != nil, let messages = snapshot.messages {
             reconcileActivityMessages(messages, local: messageDevice)
         }
-        if accepted[5] != nil,
-           let series = snapshot
-               .pollSeries {
-            pollsAccepting = series.first.map { MeetActivityCollections.number(2, $0) == 1 } ?? false
-            pollSeries = series.first.flatMap { MeetActivityCollections.text(
-                1,
-                $0
-            ) }
+        if accepted[5] != nil, let series = snapshot.pollSeries {
+            let row = series.first.map(MeetActivityObservations.series)
+            pollsAccepting = row?.accepting ?? false
+            pollSeries = row?.name
         }
-        if accepted[7] != nil,
-           let series = snapshot
-               .questionSeries {
-            activities.allowsAnonymousQuestions = series.first
-                .map { MeetActivityCollections.number(4, $0) == 1 }
-            questionsAccepting = series.first.map { MeetActivityCollections.number(2, $0) == 1 } ?? false
-            questionSeries = series.first.flatMap { MeetActivityCollections.text(
-                1,
-                $0
-            ) }
+        if accepted[7] != nil, let series = snapshot.questionSeries {
+            let row = series.first.map(MeetActivityObservations.series)
+            activities.allowsAnonymousQuestions = row?.anonymous
+            questionsAccepting = row?.accepting ?? false
+            questionSeries = row?.name
         }
         if accepted[4] != nil, let polls = snapshot.polls {
             reconcilePolls(polls)
@@ -121,40 +114,20 @@ extension NativeMeetCallSession {
     }
 
     private func reconcileMeetingSpace(_ space: Data) {
-        guard let info = try? MeetActivityCollections.bytes(6, space) else { return }
-        activities.artifacts = [("recording", 20), ("transcription", 17), ("notes", 29)].map { kind, field in
-            guard let session = try? MeetActivityCollections.bytes(field, info) else {
-                artifactSessions[kind] = nil
-                return CallArtifact(kind: kind, phase: "stopped")
+        let facts = MeetActivityObservations.space(space)
+        if !facts.artifacts.isEmpty {
+            activities.artifacts = facts.artifacts.map { artifact in
+                artifactSessions[artifact.kind] = artifact.session
+                return CallArtifact(
+                    kind: artifact.kind, phase: artifact.phase,
+                    recordingCaptionLanguage: artifact.language, issue: artifact.issue
+                )
             }
-            artifactSessions[kind] = MeetActivityCollections.text(1, session)
-            let state = try? MeetActivityCollections.bytes(2, session)
-            let phases: [UInt64: String] = [1: "starting", 2: "active", 3: "stopped", 4: "preconfigured"]
-            let phase = state.flatMap { MeetActivityCollections.number(1, $0) }
-                .flatMap { phases[$0] } ?? "unknown"
-            return CallArtifact(
-                kind: kind, phase: phase,
-                recordingCaptionLanguage: kind == "recording" && ["active", "starting"].contains(phase)
-                    ? MeetActivityWire.recordingCaptionLanguage(in: session) : nil,
-                issue: state.flatMap { artifactIssue(phase: phase, state: $0) }?.rawValue
-            )
         }
-        if let settings = try? MeetActivityCollections.bytes(11, info) {
-            activities.attendanceReportEnabled = (MeetActivityCollections.number(4, settings) ?? 0) != 0
-            activityChatLocked = MeetActivityCollections.number(2, settings) == 1
+        if let attendance = facts.attendance, let locked = facts.chatLocked {
+            activities.attendanceReportEnabled = attendance
+            activityChatLocked = locked
         }
-    }
-
-    private func artifactIssue(phase: String, state: Data) -> CallArtifactIssue? {
-        if phase == "starting", let acknowledgement = try? MeetActivityCollections.bytes(5, state),
-           MeetActivityCollections.number(2, acknowledgement) == 1,
-           MeetActivityCollections.repeated(1, acknowledgement).contains(where: { !$0.isEmpty }) {
-            return .participantCompatibility
-        }
-        if phase == "stopped", MeetActivityCollections.number(2, state) == 2 {
-            return .initializationFailed
-        }
-        return nil
     }
 
     private func reconcileActivityMessages(_ messages: [Data], local: String?) {
@@ -167,17 +140,14 @@ extension NativeMeetCallSession {
     func mergeActivityMessages(_ values: [Data], replacing: Bool, local: String?) {
         var messages = replacing ? [] : activities.messages
         for value in values.prefix(256) {
-            guard MeetActivityDataWire.isPublicChatText(value),
-                  let body = try? MeetActivityCollections.bytes(5, value),
-                  let text = MeetActivityCollections.text(1, body),
-                  let name = MeetActivityCollections.text(1, value) else { continue }
-            let id = activityHandle(name, kind: "message")
-            if let sentAt = MeetActivityDataWire.chatTimestamp(value) {
+            guard let observation = MeetActivityObservations.publicMessage(value) else { continue }
+            let id = activityHandle(observation.name, kind: "message")
+            if let sentAt = observation.sentAt {
                 meetingMessageTimes[id] = sentAt
             }
-            let device = MeetActivityCollections.text(2, value)
+            let device = observation.device
             let sender = device.flatMap { participantDevices[$0]?.displayName } ?? "Participant"
-            let pinned = MeetActivityDataWire.publicChatPin(in: value)
+            let pinned = observation.pinned
             let canChangePin = pinned.map {
                 Self.canChangeMeetingMessagePin(
                     sender: device,
@@ -189,7 +159,7 @@ extension NativeMeetCallSession {
             let message = CallMeetingMessage(
                 id: id,
                 sender: sender,
-                text: text,
+                text: observation.text,
                 isPinned: pinned,
                 canChangePin: canChangePin == true ? true : nil
             )
@@ -213,34 +183,14 @@ extension NativeMeetCallSession {
     func reconcilePolls(_ values: [Data]) {
         currentActivityPolls = [:]
         activities.polls = values.compactMap { value in
-            guard let name = MeetActivityCollections.text(1, value),
-                  name.hasPrefix((pollSeries ?? "\0") + "/"),
-                  let item = MeetActivityCollections.repeated(4, value).first,
-                  let question = try? MeetActivityCollections.bytes(1, item),
-                  let title = MeetActivityCollections.text(1, question) else { return nil }
-            let options = MeetActivityCollections.repeated(2, question)
-            let labels = options.compactMap { MeetActivityCollections.text(1, $0) }
-            guard (2 ... 10).contains(options.count), labels.count == options.count,
-                  labels.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 1000 }) else { return nil }
-            let id = activityHandle(name, kind: "poll")
+            guard let row = MeetActivityObservations.poll(value, parent: pollSeries) else { return nil }
+            let id = activityHandle(row.name, kind: "poll")
             currentActivityPolls[id] = value
             return CallPoll(
-                id: id,
-                question: title,
-                options: labels,
-                votes: options.map { option in
-                    guard let answer = try? MeetActivityCollections.bytes(2, option)
-                    else { return 0 }
-                    return Int(clamping: MeetActivityCollections.number(1, answer) ?? 0)
-                },
-                selections: options.indices.filter { index in
-                    guard let answer = try? MeetActivityCollections.bytes(2, options[index])
-                    else { return false }
-                    return MeetActivityCollections.number(2, answer) == 1
-                },
-                isOpen: MeetActivityCollections.number(3, value) == 2,
-                resultsVisible: [1, 2].contains(MeetActivityCollections.number(5, value) ?? 0)
-                    ? MeetActivityCollections.number(5, value) == 1 : nil
+                id: id, question: row.question, options: row.options.map(\.label),
+                votes: row.options.map(\.votes),
+                selections: row.options.indices.filter { row.options[$0].selected },
+                isOpen: row.open, resultsVisible: row.visible
             )
         }
     }
@@ -248,41 +198,29 @@ extension NativeMeetCallSession {
     func reconcileQuestions(_ values: [Data]) {
         currentActivityQuestions = [:]
         activities.questions = values.compactMap { value in
-            guard MeetActivityCollections.number(6, value) == 1,
-                  let name = MeetActivityCollections.text(1, value),
-                  name.hasPrefix((questionSeries ?? "\0") + "/"),
-                  let text = MeetActivityCollections.text(4, value) else { return nil }
-            let votes = (try? MeetActivityCollections.bytes(9, value))
-                .flatMap { MeetActivityCollections.number(
-                    1,
-                    $0
-                ) } ?? 0
-            let id = activityHandle(name, kind: "question")
+            guard let row = MeetActivityObservations.question(value, parent: questionSeries)
+            else { return nil }
+            let id = activityHandle(row.name, kind: "question")
             currentActivityQuestions[id] = value
             return CallQuestion(
                 id: id,
-                text: text,
-                votes: Int(clamping: votes),
-                hasVoted: MeetActivityCollections.number(10, value) == 1,
-                isAnswered: MeetActivityCollections.number(7, value) == 2
+                text: row.text,
+                votes: row.votes,
+                hasVoted: row.voted,
+                isAnswered: row.answered
             )
         }
     }
 
     func reconcileRoomPeople(_ people: [Data]) {
-        activities.people = people.compactMap { person in
-            guard let name = MeetActivityCollections.text(1, person) else { return nil }
-            let profile = try? MeetActivityCollections.bytes(3, person)
-            let title = profile.flatMap { MeetActivityCollections.text(1, $0) } ?? "Participant"
-            return CallBreakoutPerson(id: activityHandle(name, kind: "person"), name: title)
-        }
         roomAssignments = [:]
-        for person in people {
-            // A pending invitation already carries field 4. Field 5 follows
-            // actual room visits, including unassigned organizer visits.
-            guard let name = MeetActivityCollections.text(1, person),
-                  let room = MeetActivityCollections.text(4, person) else { continue }
-            roomAssignments[room, default: []].append(activityHandle(name, kind: "person"))
+        activities.people = people.compactMap { person in
+            guard let row = MeetActivityObservations.person(person) else { return nil }
+            let id = activityHandle(row.name, kind: "person")
+            if let room = row.assignedRoom {
+                roomAssignments[room, default: []].append(id)
+            }
+            return CallBreakoutPerson(id: id, name: row.title ?? "Participant")
         }
         applyRoomAssignments()
     }
@@ -295,26 +233,17 @@ extension NativeMeetCallSession {
     }
 
     func reconcileRooms(_ value: Data) {
-        let status = MeetActivityCollections.number(2, value)
-        breakoutInitialized = (status ?? 0) != 0
-        activities.breakoutClosing = status == MeetActivityWire.BreakoutStatus.closing.rawValue ? true : nil
-        activities.breakoutClosed = status == MeetActivityWire.BreakoutStatus.closed.rawValue ? true : nil
-        let open = status == MeetActivityWire.BreakoutStatus.open.rawValue
-        activities.rooms = MeetActivityCollections.repeated(4, value).compactMap { room in
-            guard MeetActivityCollections.number(5, room) != 1,
-                  let name = MeetActivityCollections.text(1, room),
-                  let title = MeetActivityCollections.text(3, room) else { return nil }
-            let code = (try? MeetActivityCollections.bytes(2, room)).flatMap { MeetActivityCollections.text(
-                1,
-                $0
-            ) }
-            let url = code.flatMap { URL(string: "https://meet.google.com/" + $0) }
+        let facts = MeetActivityObservations.rooms(value)
+        breakoutInitialized = facts.status != 0
+        activities.breakoutClosing = facts.status == MeetActivityWire.BreakoutStatus.closing
+            .rawValue ? true : nil
+        activities.breakoutClosed = facts.status == MeetActivityWire.BreakoutStatus.closed
+            .rawValue ? true : nil
+        activities.rooms = facts.rooms.map { room in
+            let url = room.code.flatMap { URL(string: "https://meet.google.com/" + $0) }
                 .flatMap { try? MeetJoinLink($0).url }
             return CallBreakoutRoom(
-                id: activityHandle(name, kind: "room"),
-                name: title,
-                isOpen: open,
-                joinURL: url
+                id: activityHandle(room.name, kind: "room"), name: room.title, isOpen: room.open, joinURL: url
             )
         }
         applyRoomAssignments()

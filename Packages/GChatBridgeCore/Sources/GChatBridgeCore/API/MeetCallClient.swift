@@ -79,12 +79,17 @@ public struct MeetResolvedCall: Sendable {
     public let space: MeetCallWire.Space
     let token: String
     let incomingInvitation: MeetIncomingInvitation?
+    let isIncoming: Bool
     private let incomingReference: String?
 
-    init(space: MeetCallWire.Space, token: String, incomingInvitation: MeetIncomingInvitation? = nil) {
+    init(
+        space: MeetCallWire.Space, token: String,
+        incomingInvitation: MeetIncomingInvitation? = nil, isIncoming: Bool = false
+    ) {
         self.space = space
         self.token = token
         self.incomingInvitation = incomingInvitation
+        self.isIncoming = isIncoming || incomingInvitation != nil
         incomingReference = nil
     }
 
@@ -95,6 +100,7 @@ public struct MeetResolvedCall: Sendable {
         self.space = space
         self.token = token
         incomingInvitation = invitation
+        isIncoming = true
         incomingReference = resolvedReference
     }
 
@@ -116,11 +122,9 @@ public enum MeetCallClientError: Error, Sendable, Equatable {
 /// Only explicit calls to these methods send requests. Resolving a DM does
 /// not ring; `invite` is the separate, visible ring action.
 public struct MeetCallClient: Sendable {
-    let transport: any HTTPTransport
-    let credentials: SessionCredentials
     let configuration: MeetCallConfiguration
-    let sha1: @Sendable (String) -> String
-    let now: @Sendable () -> Date
+    private let exchange: @Sendable (HTTPRequest) async throws -> HTTPResponse
+    let deviceExchange: MeetDeviceExchange?
 
     public init(
         transport: any HTTPTransport,
@@ -129,11 +133,32 @@ public struct MeetCallClient: Sendable {
         sha1: @escaping @Sendable (String) -> String,
         now: @escaping @Sendable () -> Date = { .now }
     ) {
-        self.transport = transport
-        self.credentials = credentials
         self.configuration = configuration
-        self.sha1 = sha1
-        self.now = now
+        deviceExchange = nil
+        exchange = { request in
+            let authorised = await credentials.authorising(request) { cookies, url in
+                SAPISIDHash.browserAuthorization(for: .init(
+                    cookies: cookies.cookies, url: url, origin: "https://meet.google.com",
+                    timestamp: Int(now().timeIntervalSince1970)
+                ), sha1: sha1)
+            }
+            guard authorised.headers["Authorization"] != nil
+            else { throw MeetCallClientError.missingSessionProof }
+            let response = try await transport.send(authorised)
+            await credentials.absorb(response.headers, from: request.url)
+            return response
+        }
+    }
+
+    /// The embedded host owns transport and credential scope for this call.
+    public init(
+        configuration: MeetCallConfiguration,
+        exchange: @escaping @Sendable (HTTPRequest) async throws -> HTTPResponse,
+        deviceExchange: MeetDeviceExchange? = nil
+    ) {
+        self.configuration = configuration
+        self.exchange = exchange
+        self.deviceExchange = deviceExchange
     }
 
     /// YNc's HNc layout: current shell application metadata when available,
@@ -231,17 +256,12 @@ public struct MeetCallClient: Sendable {
         _ request: HTTPRequest,
         received: @Sendable (HTTPResponse) async -> Void = { _ in }
     ) async throws -> HTTPResponse {
-        let authorised = await credentials.authorising(request) { cookies, url in
-            SAPISIDHash.browserAuthorization(for: .init(
-                cookies: cookies.cookies, url: url, origin: "https://meet.google.com",
-                timestamp: Int(now().timeIntervalSince1970)
-            ), sha1: sha1)
-        }
-        guard authorised.headers["Authorization"] != nil
-        else { throw MeetCallClientError.missingSessionProof }
-        let response = try await transport.send(authorised)
-        await credentials.absorb(response.headers, from: request.url)
+        let response = try await exchange(request)
         await received(response)
+        return try Self.accepted(response)
+    }
+
+    static func accepted(_ response: HTTPResponse) throws -> HTTPResponse {
         guard response.status == 200 else {
             throw MeetCallClientError.httpStatus(
                 response.status,

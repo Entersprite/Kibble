@@ -1,8 +1,9 @@
 import ChatKit
 import ChatService
+import GRDB
 
 extension SQLiteAccountStorage: ServiceCallHistoryStorage {
     public func callHistory(_ query: CallHistoryQuery) throws -> CallHistoryPage {
-        try projection.callHistory(query)
+        try database.read { db in try DurableStorageCore.callHistory(query, in: db) }
     }
 }

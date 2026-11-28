@@ -1,3 +1,4 @@
+import ChatAPI
 import ChatKit
 import Foundation
 import LocalBridgeBackend
@@ -36,6 +37,33 @@ struct NativeAccountAudioCallsTests {
         await #expect(throws: CancellationError.self) {
             try await adapter.previewMeetingTitle(at: url)
         }
+    }
+
+    @MainActor @Test func hostedCallsReuseThePresentationBindingBeforeAndAfterMedia() async {
+        let bindings = NativeAccountCallBindings()
+        let account = ConnectedAccountID("hosted")
+        let revision = ServiceAccountRevision("current")
+        let summary = AccountSummary(
+            id: account, selfID: Member.ID("self"), label: "Test", connection: .connected,
+            revision: revision
+        )
+        #expect(bindings.binding(for: summary) == nil)
+
+        let presentation = bindings.hostedBinding(account: account, revision: revision)
+        #expect(presentation.video.isAvailable)
+        let owner = UUID()
+        presentation.admissionOwner = owner
+
+        let media = bindings.hostedBinding(account: account, revision: revision)
+        #expect(media === presentation)
+        await media.retireMedia()
+        #expect(bindings.binding(for: summary) === presentation)
+        #expect(presentation.admissionOwner == owner)
+        #expect(presentation.video.isAvailable)
+
+        let old = bindings.hostedBinding(account: account, revision: ServiceAccountRevision("old"))
+        #expect(old !== presentation)
+        #expect(bindings.binding(for: summary) === presentation)
     }
 }
 
